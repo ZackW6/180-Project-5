@@ -88,13 +88,39 @@ public class Ellipsoid extends SceneObject {
     }
 
     @Override
-    public void render(Graphics2D g2, RenderContext ctx) {
-        double[][] segs = getWireframe(6, 8);
+    protected void collectPolygons(RenderContext ctx, List<RenderContext.Poly> out) {
         Color color = new Color(getColor());
-        for (double[] seg : segs) {
-            double[] w1 = localToWorld(seg[0], seg[1], seg[2]);
-            double[] w2 = localToWorld(seg[3], seg[4], seg[5]);
-            ctx.drawWorldLine(g2, w1[0], w1[1], w1[2], w2[0], w2[1], w2[2], color);
+
+        // Tessellate the surface into a fixed, small grid of quad faces,
+        // transform each vertex to world space, and bake every quad once.
+        // Because both the geometry and the light are static, the shading is
+        // computed a single time and cached by SceneObject.getPolys().
+        int latLines = 10; // rings from pole to pole
+        int lonLines = 14; // columns around the equator
+
+        // Grid of world-space vertices: (latLines+1) rows x lonLines columns.
+        double[][][] grid = new double[latLines + 1][lonLines][];
+        for (int i = 0; i <= latLines; i++) {
+            double phi = Math.PI * i / latLines; // 0..PI
+            double sinP = Math.sin(phi), cosP = Math.cos(phi);
+            for (int j = 0; j < lonLines; j++) {
+                double theta = 2 * Math.PI * j / lonLines;
+                double lx = rx * sinP * Math.cos(theta);
+                double ly = ry * cosP;
+                double lz = rz * sinP * Math.sin(theta);
+                grid[i][j] = localToWorld(lx, ly, lz);
+            }
+        }
+
+        for (int i = 0; i < latLines; i++) {
+            for (int j = 0; j < lonLines; j++) {
+                int j2 = (j + 1) % lonLines;
+                double[][] quad = new double[][]{
+                    grid[i][j], grid[i][j2],
+                    grid[i + 1][j2], grid[i + 1][j]
+                };
+                out.add(ctx.bakeFace(color, quad, x, y, z));
+            }
         }
     }
 

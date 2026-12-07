@@ -15,8 +15,8 @@ public class Player {
     // View orientation
     private double yaw;    // rotation around Y axis (left/right)
     private double pitch;  // rotation around X axis (up/down)
-    // Movement
-    private double moveSpeed = 0.08;
+    // Movement (moveSpeed is in world units per SECOND; scaled by delta time)
+    private double moveSpeed = 5.0;
     private double mouseSensitivity = 0.0025;
     // Input state
     private boolean w, a, s, d;
@@ -42,16 +42,21 @@ public class Player {
     }
 
     /**
-     * Update position based on key input. Movement is on the XZ plane.
+     * Update position based on key input. Movement is on the XZ plane and is
+     * scaled by {@code dt} (seconds since the last update) so the player moves
+     * at a constant world speed regardless of the frame rate. When rendering
+     * slows (e.g. looking at many objects), a larger dt keeps movement speed
+     * unchanged instead of making it crawl.
      */
-    public void update() {
+    public void update(double dt) {
+        double speed = moveSpeed * dt;   // distance to travel this frame
         double dx = 0, dz = 0;
         // Forward/backward along the yaw direction (sin, cos)
-        if (w) { dx += Math.sin(yaw) * moveSpeed; dz += Math.cos(yaw) * moveSpeed; }
-        if (s) { dx -= Math.sin(yaw) * moveSpeed; dz -= Math.cos(yaw) * moveSpeed; }
+        if (w) { dx += Math.sin(yaw) * speed; dz += Math.cos(yaw) * speed; }
+        if (s) { dx -= Math.sin(yaw) * speed; dz -= Math.cos(yaw) * speed; }
         // Strafe along the right direction (cos, -sin); D = right, A = left
-        if (d) { dx += Math.cos(yaw) * moveSpeed;  dz -= Math.sin(yaw) * moveSpeed; }
-        if (a) { dx -= Math.cos(yaw) * moveSpeed;  dz += Math.sin(yaw) * moveSpeed; }
+        if (d) { dx += Math.cos(yaw) * speed;  dz -= Math.sin(yaw) * speed; }
+        if (a) { dx -= Math.cos(yaw) * speed;  dz += Math.sin(yaw) * speed; }
         x += dx;
         z += dz;
         // Y is locked (no vertical movement)

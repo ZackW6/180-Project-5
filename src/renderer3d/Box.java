@@ -1,6 +1,7 @@
 package renderer3d;
 
 import java.awt.*;
+import java.util.List;
 
 /**
  * A rectangular prism (cuboid) axis-aligned in local space, defined by its
@@ -90,15 +91,13 @@ public class Box extends SceneObject {
     }
 
     @Override
-    public void render(Graphics2D g2, RenderContext ctx) {
+    protected void collectPolygons(RenderContext ctx, List<RenderContext.Poly> out) {
+        // Bake each of the 6 quad faces once; the global pass sorts/draws them.
         double[][] verts = getVertices();
-        int[][] edges = getEdges();
         Color color = new Color(getColor());
-        for (int[] edge : edges) {
-            ctx.drawWorldLine(g2,
-                verts[edge[0]][0], verts[edge[0]][1], verts[edge[0]][2],
-                verts[edge[1]][0], verts[edge[1]][1], verts[edge[1]][2],
-                color);
+        for (int[] face : getFaces()) {
+            double[][] quad = { verts[face[0]], verts[face[1]], verts[face[2]], verts[face[3]] };
+            out.add(ctx.bakeFace(color, quad, x, y, z));
         }
     }
 
@@ -134,10 +133,12 @@ public class Box extends SceneObject {
      * Returns face index tuples (quads) for the 6 faces.
      */
     public int[][] getFaces() {
+        // Vertex winding is CCW when viewed from OUTSIDE each face, so the
+        // computed normal (edge1 x edge2) points outward for correct lighting.
         return new int[][]{
-            {0,1,2,3}, // bottom
-            {4,5,6,7}, // top
-            {0,1,5,4}, // front
+            {0,3,2,1}, // bottom (normal -Y)
+            {4,5,6,7}, // top    (normal +Y)
+            {0,1,5,4}, // front  (-Z... faces viewer)
             {2,3,7,6}, // back
             {1,2,6,5}, // right
             {0,3,7,4}  // left

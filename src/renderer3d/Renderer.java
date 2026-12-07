@@ -4,6 +4,7 @@ import javax.swing.*;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.image.MemoryImageSource;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -17,6 +18,8 @@ public class Renderer {
     private final Player player;
     private final List<SceneObject> objects;
     private final RenderContext ctx;
+    // Reused accumulator for the single global depth-sorted pass.
+    private final List<RenderContext.Poly> allPolys = new ArrayList<>();
 
     private static final int WIDTH = 1200;
     private static final int HEIGHT = 800;
@@ -32,6 +35,14 @@ public class Renderer {
         this.player = player;
         this.objects = objects;
         this.ctx = new RenderContext(player, WIDTH, HEIGHT, FOV);
+
+        // Find a light source (if any) and wire its position into the shading.
+        for (SceneObject obj : objects) {
+            if (obj instanceof LightSource) {
+                ctx.setLightPosition(obj.getX(), obj.getY(), obj.getZ());
+                break;
+            }
+        }
 
         frame = new JFrame("3D Renderer");
         frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
@@ -100,9 +111,16 @@ public class Renderer {
             }
         });
 
-        // Game loop at ~60 FPS
+        // Game loop at ~60 FPS. Movement uses real delta time so the player
+        // moves at a constant world speed even when a frame takes longer
+        // (e.g. when looking at many objects), instead of slowing down.
+        final long[] lastNanos = { System.nanoTime() };
         Timer timer = new Timer(16, e -> {
-            player.update();
+            long now = System.nanoTime();
+            double dt = (now - lastNanos[0]) / 1_000_000_000.0;
+            lastNanos[0] = now;
+            if (dt > 0.1) dt = 0.1;     // clamp huge pauses (tab switched, GC)
+            player.update(dt);
             checkCollisions();
             panel.repaint();
         });
@@ -145,19 +163,6 @@ public class Renderer {
                         player.getX(), player.getY(), player.getZ());
                 player.setPosition(resolved[0], resolved[1], resolved[2]);
             }
-        }
-    }
-
-    /** Draw the ground grid (lines on the XZ plane at y=0). */
-    private void drawGroundGrid(Graphics2D g2) {
-        Color gridColor = new Color(60, 120, 60);
-        int range = 30;
-        double step = 1.0;
-        for (int i = -range; i <= range; i++) {
-            ctx.drawWorldLine(g2, i * step, 0, -range * step,
-                                 i * step, 0,  range * step, gridColor);
-            ctx.drawWorldLine(g2, -range * step, 0, i * step,
-                                 range * step, 0, i * step, gridColor);
         }
     }
 
@@ -213,15 +218,21 @@ public class Renderer {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
                                 RenderingHints.VALUE_ANTIALIAS_ON);
 
-            g2.setColor(new Color(10, 10, 20));
-            g2.fillRect(0, 0, WIDTH, HEIGHT);
-
-            drawGroundGrid(g2);
-            drawAxes(g2);
-
-            // Each object renders itself using the shared context.
+            // Gather every baked face from every solid object and rasterize them
+            // in ONE software z-buffered pass. The per-pixel depth test gives
+            // exact occlusion (fixes the overlap artifacts), and this blit also
+            // paints the background, so it runs before any line/HUD overlays.
+            allPolys.clear();
             for (SceneObject obj : objects) {
-                obj.render(g2, ctx);
+                if (obj instanceof LightSource) continue; // overlay, not baked
+                allPolys.addAll(obj.getPolys(ctx));
+            }
+            ctx.drawPolygons(g2, allPolys);
+
+            // Overlays drawn on top of the resolved image.
+            drawAxes(g2);
+            for (SceneObject obj : objects) {
+                if (obj instanceof LightSource) obj.render(g2, ctx);
             }
 
             drawCrosshair(g2);

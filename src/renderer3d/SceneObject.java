@@ -1,11 +1,18 @@
 package renderer3d;
 
 import java.awt.*;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Abstract base class for all 3D scene objects.
  * Stores position, rotation, and provides abstract methods for
  * collision detection and size measurement.
+ *
+ * Filled geometry is exposed as a list of baked, light-shaded
+ * {@link RenderContext.Poly} faces via {@link #getPolys(RenderContext)}. The
+ * bake is cached and only rebuilt when the object's transform or color changes
+ * (or the light moves), so lighting math runs once, not every frame.
  */
 public abstract class SceneObject {
     // Position in world space
@@ -14,6 +21,11 @@ public abstract class SceneObject {
     protected double rotX, rotY, rotZ;
     // Color for rendering
     protected int color;
+
+    // Cached baked faces; rebuilt lazily when the world transform changes.
+    private List<RenderContext.Poly> bakeCache;
+    // Light signature the cache was built for (re-bake if the light moves).
+    private double bakeLightX = Double.NaN, bakeLightY, bakeLightZ;
 
     public SceneObject(double x, double y, double z, int color) {
         this.x = x;
@@ -33,6 +45,7 @@ public abstract class SceneObject {
 
     public void setPosition(double x, double y, double z) {
         this.x = x; this.y = y; this.z = z;
+        invalidateBake();
     }
 
     public double getRotX() { return rotX; }
@@ -41,10 +54,40 @@ public abstract class SceneObject {
 
     public void setRotation(double rotX, double rotY, double rotZ) {
         this.rotX = rotX; this.rotY = rotY; this.rotZ = rotZ;
+        invalidateBake();
     }
 
     public int getColor() { return color; }
-    public void setColor(int color) { this.color = color; }
+    public void setColor(int color) { this.color = color; invalidateBake(); }
+
+    /** Discard the cached bake so it is rebuilt on the next getPolys(). */
+    protected void invalidateBake() { bakeCache = null; }
+
+    /**
+     * Return this object's baked, shaded faces, rebuilding them if the
+     * transform or the scene light changed since the last bake.
+     */
+    public List<RenderContext.Poly> getPolys(RenderContext ctx) {
+        boolean lightChanged = ctx.getLightX() != bakeLightX
+                || ctx.getLightY() != bakeLightY
+                || ctx.getLightZ() != bakeLightZ;
+        if (bakeCache == null || lightChanged) {
+            List<RenderContext.Poly> out = new ArrayList<>();
+            collectPolygons(ctx, out);
+            bakeCache = out;
+            bakeLightX = ctx.getLightX();
+            bakeLightY = ctx.getLightY();
+            bakeLightZ = ctx.getLightZ();
+        }
+        return bakeCache;
+    }
+
+    /**
+     * Subclasses with filled geometry override this to add their baked faces to
+     * {@code out}, using {@link RenderContext#bakeFace}. Default: no faces.
+     */
+    protected void collectPolygons(RenderContext ctx, List<RenderContext.Poly> out) {
+    }
 
     /**
      * Check if a point (e.g., player position) collides with this object.
@@ -92,10 +135,14 @@ public abstract class SceneObject {
     public abstract String getTypeName();
 
     /**
-     * Render this object onto the canvas using the provided render context.
-     * Each concrete shape implements its own drawing logic.
+     * Render this object onto the canvas directly. Most solid shapes instead
+     * contribute baked faces through {@link #collectPolygons} and are drawn by
+     * the global {@link RenderContext#drawPolygons} pass, so their render() is
+     * a no-op. Objects that draw custom lines (e.g. the light marker) override
+     * this.
      */
-    public abstract void render(Graphics2D g2, RenderContext ctx);
+    public void render(Graphics2D g2, RenderContext ctx) {
+    }
 
     /**
      * Get the distance from this object's center to a point.

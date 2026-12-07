@@ -1,6 +1,7 @@
 package renderer3d;
 
 import java.awt.*;
+import java.util.List;
 
 /**
  * A square-based pyramid defined by center, base half-width, and height.
@@ -66,15 +67,14 @@ public class Pyramid extends SceneObject {
     }
 
     @Override
-    public void render(Graphics2D g2, RenderContext ctx) {
+    protected void collectPolygons(RenderContext ctx, List<RenderContext.Poly> out) {
+        // Bake each face (1 quad base + 4 triangles) once; the global pass sorts/draws.
         double[][] verts = getVertices();
-        int[][] edges = getEdges();
         Color color = new Color(getColor());
-        for (int[] edge : edges) {
-            ctx.drawWorldLine(g2,
-                verts[edge[0]][0], verts[edge[0]][1], verts[edge[0]][2],
-                verts[edge[1]][0], verts[edge[1]][1], verts[edge[1]][2],
-                color);
+        for (int[] face : getFaces()) {
+            double[][] poly = new double[face.length][3];
+            for (int i = 0; i < face.length; i++) poly[i] = verts[face[i]];
+            out.add(ctx.bakeFace(color, poly, x, y, z));
         }
     }
 

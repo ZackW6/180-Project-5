@@ -16,6 +16,13 @@ public class TestWorld {
     public static void main(String[] args) {
         List<SceneObject> world = new ArrayList<>();
 
+        // Floor: a large subdivided plane at y = 0. The subdivision lets the
+        // point light produce a smooth light-to-dark gradient across it.
+        Plane floor = new Plane(0, 0, 0, 60, 60, 24, new Color(70, 130, 70).getRGB());
+
+        // A single point light high above the scene center drives all shading.
+        LightSource light = new LightSource(0, 14, 4, Color.YELLOW.getRGB());
+
         // Cube of side 2 resting on the ground -> center y = 1
         Cube cube = new Cube(3, 1, 5, 1.0, Color.ORANGE.getRGB());
         cube.setRotation(0, Math.toRadians(30), 0);
@@ -41,6 +48,14 @@ public class TestWorld {
         // its lowest point rests at y = 0.
         Ellipsoid egg = new Ellipsoid(2, 1.4, -9, 0.9, 1.4, 1.2, new Color(230, 160, 70).getRGB());
 
+        // A few extra objects to fill out the shaded scene.
+        Box tower = new Box(-10, 1.5, 6, 0.8, 1.5, 0.8, new Color(200, 120, 200).getRGB());
+        Ellipsoid blob = new Ellipsoid(9, 0.9, 8, 1.3, 0.9, 1.1, new Color(80, 200, 200).getRGB());
+        Cube smallCube = new Cube(-2, 0.6, 9, 0.6, new Color(230, 200, 90).getRGB());
+        smallCube.setRotation(0, Math.toRadians(15), 0);
+
+        world.add(floor);
+        world.add(light);
         world.add(cube);
         world.add(sphere);
         world.add(pyramid);
@@ -48,6 +63,9 @@ public class TestWorld {
         world.add(smallSphere);
         world.add(slab);
         world.add(egg);
+        world.add(tower);
+        world.add(blob);
+        world.add(smallCube);
 
         // Print size measurements to the console as a sanity check
         System.out.println("=== Test World Objects ===");
