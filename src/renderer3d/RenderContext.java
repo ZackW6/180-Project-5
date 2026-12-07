@@ -2,6 +2,7 @@ package renderer3d;
 
 import java.awt.*;
 import java.awt.image.BufferedImage;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -31,10 +32,15 @@ public class RenderContext {
     // bit more scene is drawn past the visible frame, helping fill the corners.
     private double overscan = 0.86;
 
-    // Point-light source used for baked per-face shading (gradient of light/dark).
-    private double lightX = 0, lightY = 12, lightZ = 0;
+    // Point lights used for baked per-face shading. Many lights are supported;
+    // each contributes colored Lambert + distance falloff, summed at bake time.
+    private final List<Light> lights = new ArrayList<>();
+    private int lightVersion = 0;    // bumped whenever the light set changes
     private double ambient = 0.18;   // base brightness so unlit faces aren't pure black
-    private double lightRange = 55;  // distance over which the light fades out
+    // Fallback light (kept for the single-light API / default shading).
+    private double lightX = 0, lightY = 12, lightZ = 0;
+    private double lightRange = 55;  // default distance over which a light fades
+    private boolean useDefaultLight = true;
 
     // Per-frame cached camera transform (recomputed at the start of each pass).
     private double cCosYaw, cSinYaw, cCosPitch, cSinPitch, cScale;
@@ -80,9 +86,37 @@ public class RenderContext {
 
     // --- Lighting ---------------------------------------------------------
 
-    /** Set the point-light position in world space. */
+    /**
+     * Register an additional point light. The shaded bake is invalidated by
+     * bumping {@link #getLightVersion()} so objects re-bake with the new set.
+     */
+    public void addLight(double lx, double ly, double lz,
+                         double range, double intensity, int rgb) {
+        Light l = new Light();
+        l.x = lx; l.y = ly; l.z = lz;
+        l.range = range; l.intensity = intensity; l.rgb = rgb;
+        lights.add(l);
+        useDefaultLight = false;
+        lightVersion++;
+    }
+
+    /** Remove all registered lights (restores the single default light). */
+    public void clearLights() {
+        lights.clear();
+        useDefaultLight = true;
+        lightVersion++;
+    }
+
+    /** Bump when the light set changes so cached bakes are known-stale. */
+    public void invalidateLights() { lightVersion++; }
+
+    /** Monotonic counter identifying the current light configuration. */
+    public int getLightVersion() { return lightVersion; }
+
+    /** Set the point-light position in world space (legacy single-light API). */
     public void setLightPosition(double lx, double ly, double lz) {
         this.lightX = lx; this.lightY = ly; this.lightZ = lz;
+        if (useDefaultLight) lightVersion++;
     }
     public double getLightX() { return lightX; }
     public double getLightY() { return lightY; }
@@ -169,22 +203,59 @@ public class RenderContext {
         if (nx * ox + ny * oy + nz * oz < 0) { nx = -nx; ny = -ny; nz = -nz; }
         p.nx = nx; p.ny = ny; p.nz = nz;
 
-        // Lambert + distance attenuation, baked once.
-        double lx = lightX - cx, ly = lightY - cy, lz = lightZ - cz;
-        double dist = Math.sqrt(lx * lx + ly * ly + lz * lz);
-        if (dist < 1e-6) dist = 1e-6;
-        lx /= dist; ly /= dist; lz /= dist;
-        double ndotl = nx * lx + ny * ly + nz * lz;
-        if (ndotl < 0) ndotl = 0;
-        double atten = Math.max(0.0, 1.0 - dist / lightRange);
-        double bright = ambient + (1.0 - ambient) * ndotl * atten;
-        if (bright > 1.0) bright = 1.0;
+        // Sum colored Lambert + distance falloff from every light, baked once.
+        double lr = 0, lg = 0, lb = 0; // accumulated light per channel (0..1+)
+        if (useDefaultLight || lights.isEmpty()) {
+            double[] c = lightContribution(lightX, lightY, lightZ, lightRange, 1.0,
+                    0xFFFFFFFF, cx, cy, cz, nx, ny, nz);
+            lr += c[0]; lg += c[1]; lb += c[2];
+        } else {
+            for (int i = 0; i < lights.size(); i++) {
+                Light L = lights.get(i);
+                double[] c = lightContribution(L.x, L.y, L.z, L.range, L.intensity,
+                        L.rgb, cx, cy, cz, nx, ny, nz);
+                lr += c[0]; lg += c[1]; lb += c[2];
+            }
+        }
 
-        int r = clamp((int) (base.getRed()   * bright));
-        int g = clamp((int) (base.getGreen() * bright));
-        int b = clamp((int) (base.getBlue()  * bright));
+        // Final brightness per channel = ambient + (1-ambient)*lightSum (clamped).
+        double br = ambient + (1.0 - ambient) * lr; if (br > 1.0) br = 1.0;
+        double bg = ambient + (1.0 - ambient) * lg; if (bg > 1.0) bg = 1.0;
+        double bb = ambient + (1.0 - ambient) * lb; if (bb > 1.0) bb = 1.0;
+
+        int r = clamp((int) (base.getRed()   * br));
+        int g = clamp((int) (base.getGreen() * bg));
+        int b = clamp((int) (base.getBlue()  * bb));
         p.fillRGB = (0xFF << 24) | (r << 16) | (g << 8) | b;
         return p;
+    }
+
+    // Scratch for lightContribution (avoids allocation per light per face).
+    private final double[] lightOut = new double[3];
+
+    /**
+     * Colored Lambert term from a single light at (lx,ly,lz) onto a face with
+     * centroid (cx,cy,cz) and normal (nx,ny,nz). Returns weighted {r,g,b}
+     * contributions (each 0..intensity) in the reusable lightOut array.
+     */
+    private double[] lightContribution(double lx, double ly, double lz,
+                                       double range, double intensity, int rgb,
+                                       double cx, double cy, double cz,
+                                       double nx, double ny, double nz) {
+        lightOut[0] = lightOut[1] = lightOut[2] = 0;
+        double dx = lx - cx, dy = ly - cy, dz = lz - cz;
+        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist < 1e-6) dist = 1e-6;
+        if (range <= 0) range = 1e-6;
+        double atten = 1.0 - dist / range;
+        if (atten <= 0) return lightOut;                 // beyond this light
+        double ndotl = (nx * dx + ny * dy + nz * dz) / dist;
+        if (ndotl <= 0) return lightOut;                 // back-facing to light
+        double f = ndotl * atten * intensity;
+        lightOut[0] = f * (((rgb >> 16) & 0xFF) / 255.0);
+        lightOut[1] = f * (((rgb >> 8) & 0xFF) / 255.0);
+        lightOut[2] = f * ((rgb & 0xFF) / 255.0);
+        return lightOut;
     }
 
     // --- Per-frame pass ---------------------------------------------------
@@ -387,5 +458,13 @@ public class RenderContext {
             this.n = n;
             wx = new double[n]; wy = new double[n]; wz = new double[n];
         }
+    }
+
+    /** A colored point light contributing to the baked shading. */
+    public static final class Light {
+        double x, y, z;      // world position
+        double range;        // fade distance
+        double intensity;    // brightness multiplier (typically ~1)
+        int rgb;             // light color (0xFFRRGGBB)
     }
 }

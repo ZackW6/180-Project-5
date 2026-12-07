@@ -3,15 +3,15 @@ package renderer3d;
 import java.awt.event.KeyEvent;
 
 /**
- * Player with position, view orientation (yaw/pitch), WASD movement, and mouse-look.
- * Movement is locked to the XZ plane (Y is up).
+ * The player: a {@link Character} (so it carries a human-sized ellipsoid collider
+ * and position) that additionally has view orientation (yaw/pitch), WASD movement,
+ * and mouse-look. Movement is locked to the XZ plane (Y is up), so the anchor
+ * height stays at eye level.
  *
  * The forward direction is (sin(yaw), 0, cos(yaw)) and the right direction is
  * (cos(yaw), 0, -sin(yaw)), matching RenderContext's projection convention.
  */
-public class Player {
-    // Position in world space
-    private double x, y, z;
+public class Player extends Character {
     // View orientation
     private double yaw;    // rotation around Y axis (left/right)
     private double pitch;  // rotation around X axis (up/down)
@@ -22,9 +22,7 @@ public class Player {
     private boolean w, a, s, d;
 
     public Player(double x, double y, double z) {
-        this.x = x;
-        this.y = y;
-        this.z = z;
+        super(x, y, z);
         this.yaw = 0;
         this.pitch = 0;
     }
@@ -81,15 +79,8 @@ public class Player {
     }
 
     // --- Getters & Setters ---
-    public double getX() { return x; }
-    public double getY() { return y; }
-    public double getZ() { return z; }
     public double getYaw() { return yaw; }
     public double getPitch() { return pitch; }
-
-    public void setPosition(double x, double y, double z) {
-        this.x = x; this.y = y; this.z = z;
-    }
 
     public void setMoveSpeed(double speed) { this.moveSpeed = speed; }
     public void setMouseSensitivity(double sens) { this.mouseSensitivity = sens; }
@@ -103,13 +94,6 @@ public class Player {
             Math.sin(pitch),
             Math.cos(yaw) * Math.cos(pitch)
         };
-    }
-
-    /**
-     * Check if this player collides with any scene object.
-     */
-    public boolean collidesWith(SceneObject obj) {
-        return obj.collidesWith(x, y, z);
     }
 
     @Override

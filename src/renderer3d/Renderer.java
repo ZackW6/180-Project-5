@@ -36,13 +36,9 @@ public class Renderer {
         this.objects = objects;
         this.ctx = new RenderContext(player, WIDTH, HEIGHT, FOV);
 
-        // Find a light source (if any) and wire its position into the shading.
-        for (SceneObject obj : objects) {
-            if (obj instanceof LightSource) {
-                ctx.setLightPosition(obj.getX(), obj.getY(), obj.getZ());
-                break;
-            }
-        }
+        // Register EVERY light in the scene (including those nested inside
+        // composite Groups) as a colored point light driving the baked shading.
+        registerLights();
 
         frame = new JFrame("3D Renderer");
         frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
@@ -129,6 +125,23 @@ public class Renderer {
         panel.requestFocusInWindow();
     }
 
+    /**
+     * Recursively collect every LightSource (including those nested inside
+     * Groups) and register it with the render context. If the scene has no
+     * lights, the single default overhead light remains in effect.
+     */
+    private void registerLights() {
+        List<LightSource> found = new ArrayList<>();
+        for (SceneObject obj : objects) obj.collectLights(found);
+        if (found.isEmpty()) return;      // keep the default light
+        ctx.clearLights();
+        for (LightSource l : found) {
+            double[] wp = l.getWorldPosition();
+            ctx.addLight(wp[0], wp[1], wp[2],
+                    l.getRange(), l.getIntensity(), l.getColor());
+        }
+    }
+
     /** Hide the cursor, snap it to the panel center, and start capturing deltas. */
     private void lockMouse() {
         mouseLocked = true;
@@ -151,19 +164,14 @@ public class Renderer {
     }
 
     /**
-     * Resolve collisions between the player (treated as a point on the XZ
-     * plane) and every scene object. Each shape knows how to eject the player
-     * correctly (nearest face for boxes, ellipse slice for ellipsoids), so we
-     * just delegate and keep the player's eye height.
+     * Resolve collisions between the player's body and the scene. The Player is
+     * a {@link Character}, so it owns a human-sized ellipsoid collider and does
+     * the inflated multi-sample ejection itself (each shape only knows how to
+     * eject a single point). This keeps the head/eyes a realistic distance clear
+     * of walls instead of phasing through them.
      */
     private void checkCollisions() {
-        for (SceneObject obj : objects) {
-            if (obj.collidesWith(player.getX(), player.getY(), player.getZ())) {
-                double[] resolved = obj.resolveCollision(
-                        player.getX(), player.getY(), player.getZ());
-                player.setPosition(resolved[0], resolved[1], resolved[2]);
-            }
-        }
+        player.resolveCollisions(objects);
     }
 
     /** Draw the world coordinate axes at the origin. */
@@ -224,15 +232,16 @@ public class Renderer {
             // paints the background, so it runs before any line/HUD overlays.
             allPolys.clear();
             for (SceneObject obj : objects) {
-                if (obj instanceof LightSource) continue; // overlay, not baked
                 allPolys.addAll(obj.getPolys(ctx));
             }
             ctx.drawPolygons(g2, allPolys);
 
-            // Overlays drawn on top of the resolved image.
+            // Overlays drawn on top of the resolved image. render() is a no-op
+            // for solid shapes but lets Groups recursively draw nested LightSource
+            // markers.
             drawAxes(g2);
             for (SceneObject obj : objects) {
-                if (obj instanceof LightSource) obj.render(g2, ctx);
+                obj.render(g2, ctx);
             }
 
             drawCrosshair(g2);

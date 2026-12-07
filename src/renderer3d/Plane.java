@@ -60,25 +60,25 @@ public class Plane extends SceneObject {
         double cw = width / divisions;   // cell width
         double cd = depth / divisions;   // cell depth
 
-        // Bake every cell once. The floor is static and the light is static,
-        // so each cell's distance-based brightness is computed a single time
-        // (SceneObject.getPolys caches the result).
+        // A point one unit BELOW the plane (in local space, then mapped to
+        // world) so bakeFace auto-orients each cell's normal to point +Y.
+        double[] below = localToWorld(0, -1.0, 0);
+
+        // Bake every cell once. Build cells in this plane's LOCAL space (a flat
+        // grid at local y=0 centered on the origin) and map corners through
+        // localToWorld, so the plane works both as a top-level floor and as a
+        // sidewalk embedded in a Group.
         for (int i = 0; i < divisions; i++) {
-            double z0 = z - halfD + i * cd;
+            double z0 = -halfD + i * cd;
             double z1 = z0 + cd;
             for (int j = 0; j < divisions; j++) {
-                double x0 = x - halfW + j * cw;
+                double x0 = -halfW + j * cw;
                 double x1 = x0 + cw;
-                // All vertices share the plane's height y.
                 double[][] cell = new double[][]{
-                    { x0, y, z0 }, { x1, y, z0 },
-                    { x1, y, z1 }, { x0, y, z1 }
+                    localToWorld(x0, 0, z0), localToWorld(x1, 0, z0),
+                    localToWorld(x1, 0, z1), localToWorld(x0, 0, z1)
                 };
-                // Pass a center just BELOW the plane so the auto-oriented
-                // normal points up (+Y), the floor's visible face.
-                double cxf = (x0 + x1) / 2.0;
-                double czf = (z0 + z1) / 2.0;
-                out.add(ctx.bakeFace(color, cell, cxf, y - 1.0, czf));
+                out.add(ctx.bakeFace(color, cell, below[0], below[1], below[2]));
             }
         }
     }

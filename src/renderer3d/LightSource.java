@@ -10,6 +10,8 @@ import java.awt.*;
  */
 public class LightSource extends SceneObject {
     private final double radius;
+    private double range = 22.0;       // distance over which this light fades
+    private double intensity = 1.15;   // brightness multiplier
 
     public LightSource(double x, double y, double z, int color) {
         this(x, y, z, 0.35, color);
@@ -22,8 +24,17 @@ public class LightSource extends SceneObject {
 
     public double getRadius() { return radius; }
 
-    /** The light's world position (same as its object position). */
+    public double getRange() { return range; }
+    public LightSource setRange(double range) { this.range = range; return this; }
+
+    public double getIntensity() { return intensity; }
+    public LightSource setIntensity(double intensity) { this.intensity = intensity; return this; }
+
+    /** The light's position in its own local space (== object position). */
     public double[] getPosition() { return new double[]{ x, y, z }; }
+
+    /** The light's TRUE world position, composing through any parent group. */
+    public double[] getWorldPosition() { return worldCenter(); }
 
     @Override
     public boolean collidesWith(double px, double py, double pz) {

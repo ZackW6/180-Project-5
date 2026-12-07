@@ -22,8 +22,10 @@ public class Pyramid extends SceneObject {
 
     @Override
     public boolean collidesWith(double px, double py, double pz) {
-        // Transform point into local space
-        double[] local = inverseRotatePoint(px - x, py - y, pz - z);
+        // Transform point into local space (relative to the WORLD center so a
+        // pyramid nested inside a Group collides correctly).
+        double[] wc = worldCenter();
+        double[] local = inverseRotatePoint(px - wc[0], py - wc[1], pz - wc[2]);
         double lx = local[0], ly = local[1], lz = local[2];
 
         // Pyramid is centered at origin with base at y=-height/2, apex at y=+height/2
@@ -68,13 +70,14 @@ public class Pyramid extends SceneObject {
 
     @Override
     protected void collectPolygons(RenderContext ctx, List<RenderContext.Poly> out) {
-        // Bake each face (1 quad base + 4 triangles) once; the global pass sorts/draws.
-        double[][] verts = getVertices();
+        // Bake each face (1 quad base + 4 triangles) once; the global pass rasterizes.
+        double[][] verts = getVertices();          // world space (parent-aware)
         Color color = new Color(getColor());
+        double[] wc = worldCenter();               // world center for normal orientation
         for (int[] face : getFaces()) {
             double[][] poly = new double[face.length][3];
             for (int i = 0; i < face.length; i++) poly[i] = verts[face[i]];
-            out.add(ctx.bakeFace(color, poly, x, y, z));
+            out.add(ctx.bakeFace(color, poly, wc[0], wc[1], wc[2]));
         }
     }
 

@@ -33,7 +33,11 @@ public class Box extends SceneObject {
 
     @Override
     public boolean collidesWith(double px, double py, double pz) {
-        double[] local = inverseRotatePoint(px - x, py - y, pz - z);
+        // Measure the offset from this box's WORLD center so a box nested inside
+        // a Group still collides correctly. For a top-level box worldCenter()
+        // equals (x,y,z), so behavior (including its own rotation) is unchanged.
+        double[] wc = worldCenter();
+        double[] local = inverseRotatePoint(px - wc[0], py - wc[1], pz - wc[2]);
         return Math.abs(local[0]) <= hx &&
                Math.abs(local[1]) <= hy &&
                Math.abs(local[2]) <= hz;
@@ -50,7 +54,8 @@ public class Box extends SceneObject {
         if (!collidesWith(px, py, pz)) {
             return new double[]{ px, py, pz };
         }
-        double[] local = inverseRotatePoint(px - x, py - y, pz - z);
+        double[] wc = worldCenter();
+        double[] local = inverseRotatePoint(px - wc[0], py - wc[1], pz - wc[2]);
 
         // Penetration depth into each of the four side faces.
         double penX = hx - Math.abs(local[0]);
@@ -66,7 +71,7 @@ public class Box extends SceneObject {
 
         double[] worldOff = rotatePoint(local[0], local[1], local[2]);
         // Keep the player's eye height fixed (movement is locked to the XZ plane).
-        return new double[]{ x + worldOff[0], py, z + worldOff[2] };
+        return new double[]{ wc[0] + worldOff[0], py, wc[2] + worldOff[2] };
     }
 
     @Override
@@ -92,12 +97,13 @@ public class Box extends SceneObject {
 
     @Override
     protected void collectPolygons(RenderContext ctx, List<RenderContext.Poly> out) {
-        // Bake each of the 6 quad faces once; the global pass sorts/draws them.
-        double[][] verts = getVertices();
+        // Bake each of the 6 quad faces once; the global pass rasterizes them.
+        double[][] verts = getVertices();          // world space (parent-aware)
         Color color = new Color(getColor());
+        double[] wc = worldCenter();               // world center for normal orientation
         for (int[] face : getFaces()) {
             double[][] quad = { verts[face[0]], verts[face[1]], verts[face[2]], verts[face[3]] };
-            out.add(ctx.bakeFace(color, quad, x, y, z));
+            out.add(ctx.bakeFace(color, quad, wc[0], wc[1], wc[2]));
         }
     }
 

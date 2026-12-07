@@ -6,79 +6,95 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Entry point: builds a small test world with a few shapes, places a player,
- * and launches the JFrame renderer.
+ * Entry point: builds a small night-time neighborhood out of reusable composite
+ * {@link Group} prefabs (houses, light poles, sidewalks) placed around a grass
+ * floor, plus a few showcase shapes near the origin. Launches the JFrame
+ * renderer.
  *
- * World convention: Y is up. The player moves on the XZ plane. Shapes rest
- * on the ground (their lowest point at y = 0).
+ * World convention: Y is up. The player moves on the XZ plane. Prefabs rest on
+ * the ground (their lowest point at y = 0) and are placed/rotated purely through
+ * their Group transform, thanks to the parent-composed localToWorld chain.
  */
 public class TestWorld {
     public static void main(String[] args) {
         List<SceneObject> world = new ArrayList<>();
 
-        // Floor: a large subdivided plane at y = 0. The subdivision lets the
-        // point light produce a smooth light-to-dark gradient across it.
-        Plane floor = new Plane(0, 0, 0, 60, 60, 24, new Color(70, 130, 70).getRGB());
-
-        // A single point light high above the scene center drives all shading.
-        LightSource light = new LightSource(0, 14, 4, Color.YELLOW.getRGB());
-
-        // Cube of side 2 resting on the ground -> center y = 1
-        Cube cube = new Cube(3, 1, 5, 1.0, Color.ORANGE.getRGB());
-        cube.setRotation(0, Math.toRadians(30), 0);
-
-        // Sphere of radius 1.2 -> center y = 1.2
-        Sphere sphere = new Sphere(-4, 1.2, 6, 1.2, Color.CYAN.getRGB());
-
-        // Pyramid with base side 2, height 2.5 -> base at y=0 so center y = height/2
-        double pyrH = 2.5;
-        Pyramid pyramid = new Pyramid(0, pyrH / 2.0, -6, 1.0, pyrH, new Color(180, 90, 220).getRGB());
-        pyramid.setRotation(0, Math.toRadians(45), 0);
-
-        // A couple more shapes for a richer scene
-        Cube tallCube = new Cube(8, 2.0, -3, 2.0, new Color(230, 80, 80).getRGB());
-        Sphere smallSphere = new Sphere(6, 0.6, -8, 0.6, new Color(120, 220, 120).getRGB());
-
-        // General rectangular prism: half-extents (hx, hy, hz). Resting on the
-        // ground means its center y equals its half-height (hy).
-        Box slab = new Box(-7, 0.5, -3, 1.5, 0.5, 1.0, new Color(90, 160, 230).getRGB());
-        slab.setRotation(0, Math.toRadians(20), 0);
-
-        // General ellipsoid: semi-axes (rx, ry, rz). Center y equals its ry so
-        // its lowest point rests at y = 0.
-        Ellipsoid egg = new Ellipsoid(2, 1.4, -9, 0.9, 1.4, 1.2, new Color(230, 160, 70).getRGB());
-
-        // A few extra objects to fill out the shaded scene.
-        Box tower = new Box(-10, 1.5, 6, 0.8, 1.5, 0.8, new Color(200, 120, 200).getRGB());
-        Ellipsoid blob = new Ellipsoid(9, 0.9, 8, 1.3, 0.9, 1.1, new Color(80, 200, 200).getRGB());
-        Cube smallCube = new Cube(-2, 0.6, 9, 0.6, new Color(230, 200, 90).getRGB());
-        smallCube.setRotation(0, Math.toRadians(15), 0);
-
+        // Grass floor: one large subdivided plane at y = 0. Its cells let the many
+        // point lights paint smooth light-to-dark gradients across the ground.
+        Plane floor = new Plane(0, 0, 0, 70, 70, 34, new Color(48, 92, 52).getRGB());
         world.add(floor);
-        world.add(light);
-        world.add(cube);
-        world.add(sphere);
-        world.add(pyramid);
-        world.add(tallCube);
-        world.add(smallSphere);
-        world.add(slab);
-        world.add(egg);
-        world.add(tower);
-        world.add(blob);
-        world.add(smallCube);
 
-        // Print size measurements to the console as a sanity check
-        System.out.println("=== Test World Objects ===");
-        for (SceneObject obj : world) {
-            System.out.printf("%s%n", obj);
-            System.out.printf("  volume=%.2f surfaceArea=%.2f boundingRadius=%.2f%n",
-                    obj.getVolume(), obj.getSurfaceArea(), obj.getBoundingRadius());
+        // --- Sidewalks: a cross of concrete paths through the center ----------
+        int concrete = new Color(168, 168, 172).getRGB();
+        world.add(Prefabs.sidewalk(0, 0, 46, 3.0, concrete));        // along X
+        world.add(rotate(Prefabs.sidewalk(0, 0, 46, 3.0, concrete), Math.PI / 2)); // along Z
+        world.add(Prefabs.sidewalk(0, -13, 46, 3.0, concrete));      // parallel street
+        world.add(Prefabs.sidewalk(0, 13, 46, 3.0, concrete));       // parallel street
+
+        // --- Houses: two rows facing the central walk -------------------------
+        int wallA = new Color(205, 168, 128).getRGB();
+        int wallB = new Color(150, 170, 190).getRGB();
+        int roofRed = new Color(120, 58, 50).getRGB();
+        int roofBlue = new Color(58, 74, 110).getRGB();
+
+        // North row (behind the z = -13 sidewalk), facing +Z toward the walk.
+        world.add(Prefabs.house(-14, -17.5, 5.0, 4.0, 2.8, 1.8, wallA, roofRed));
+        world.add(Prefabs.house( -4, -17.5, 5.0, 4.0, 2.8, 1.8, wallB, roofBlue));
+        world.add(Prefabs.house(  6, -17.5, 5.0, 4.0, 2.8, 1.8, wallA, roofBlue));
+        world.add(Prefabs.house( 16, -17.5, 5.0, 4.0, 2.8, 1.8, wallB, roofRed));
+
+        // South row (behind the z = +13 sidewalk), facing -Z (rotated 180deg).
+        world.add(rotate(Prefabs.house(-14, 17.5, 5.0, 4.0, 2.8, 1.8, wallB, roofBlue), Math.PI));
+        world.add(rotate(Prefabs.house( -4, 17.5, 5.0, 4.0, 2.8, 1.8, wallA, roofRed), Math.PI));
+        world.add(rotate(Prefabs.house(  6, 17.5, 5.0, 4.0, 2.8, 1.8, wallB, roofRed), Math.PI));
+        world.add(rotate(Prefabs.house( 16, 17.5, 5.0, 4.0, 2.8, 1.8, wallA, roofBlue), Math.PI));
+
+        // --- Light poles lining the central sidewalk --------------------------
+        // Warm sodium street lights; each pole carries its own real LightSource,
+        // so together they flood the paths with overlapping pools of light.
+        int warm = new Color(255, 224, 170).getRGB();
+        int cool = new Color(190, 210, 255).getRGB();
+        double[] xs = { -20, -12, -4, 4, 12, 20 };
+        for (int i = 0; i < xs.length; i++) {
+            int col = (i % 2 == 0) ? warm : cool;
+            Group pole = Prefabs.lightPole(xs[i], -2.6, 6.0, 1.1, col, 17.0, 1.35);
+            world.add(pole);
+            // Mirror across the walk so the path is lit from both sides.
+            world.add(Prefabs.lightPole(xs[i], 2.6, 6.0, -1.1, col, 17.0, 1.35));
         }
 
-        // Player starts a few units back looking toward the origin, eye height ~1.5
-        Player player = new Player(0, 1.5, 14);
+        // A couple of poles on the cross street too.
+        world.add(rotate(Prefabs.lightPole(-2.6, 8, 6.0, 1.1, warm, 16.0, 1.3), -Math.PI / 2));
+        world.add(rotate(Prefabs.lightPole(-2.6, -8, 6.0, 1.1, cool, 16.0, 1.3), Math.PI / 2));
+
+        // --- A lone overhead light high above the plaza -----------------------
+        world.add(new LightSource(0, 16, 0, 0.4, new Color(255, 250, 230).getRGB())
+                .setRange(48.0).setIntensity(0.9));
+
+        // --- A few showcase shapes near the origin ----------------------------
+        Cube cube = new Cube(3, 1, 5, 1.0, Color.ORANGE.getRGB());
+        cube.setRotation(0, Math.toRadians(30), 0);
+        world.add(cube);
+
+        Sphere sphere = new Sphere(-4, 1.2, 6, 1.2, Color.CYAN.getRGB());
+        world.add(sphere);
+
+        double pyrH = 2.5;
+        Pyramid pyramid = new Pyramid(0, pyrH / 2.0, -6, 1.0, pyrH,
+                new Color(180, 90, 220).getRGB());
+        pyramid.setRotation(0, Math.toRadians(45), 0);
+        world.add(pyramid);
+
+        // Player starts a few units back looking toward the neighborhood, eye ~1.6.
+        Player player = new Player(0, 1.6, 6);
 
         // Launch the renderer on the Swing EDT
         SwingUtilities.invokeLater(() -> new Renderer(player, world));
+    }
+
+    /** Rotate a group about its own local origin (yaw around Y) and return it. */
+    private static Group rotate(Group g, double yaw) {
+        g.setRotation(0, yaw, 0);
+        return g;
     }
 }

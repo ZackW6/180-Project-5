@@ -28,7 +28,9 @@ public class Ellipsoid extends SceneObject {
 
     @Override
     public boolean collidesWith(double px, double py, double pz) {
-        double dx = px - x, dy = py - y, dz = pz - z;
+        // Use the WORLD center so an ellipsoid nested in a Group collides correctly.
+        double[] wc = worldCenter();
+        double dx = px - wc[0], dy = py - wc[1], dz = pz - wc[2];
         return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) + (dz * dz) / (rz * rz) <= 1.0;
     }
 
@@ -44,7 +46,8 @@ public class Ellipsoid extends SceneObject {
         if (!collidesWith(px, py, pz)) {
             return new double[]{ px, py, pz };
         }
-        double dy = py - y;
+        double[] wc = worldCenter();
+        double dy = py - wc[1];
 
         // Semi-axes of the horizontal ellipse slice at the player's height.
         double t = 1.0 - (dy * dy) / (ry * ry);
@@ -55,11 +58,11 @@ public class Ellipsoid extends SceneObject {
         double sliceRx = rx * Math.sqrt(t);
         double sliceRz = rz * Math.sqrt(t);
 
-        double dx = px - x, dz = pz - z;
+        double dx = px - wc[0], dz = pz - wc[2];
         double ang = Math.atan2(dz / sliceRz, dx / sliceRx);
         double margin = 1.05;
-        double nx = x + Math.cos(ang) * sliceRx * margin;
-        double nz = z + Math.sin(ang) * sliceRz * margin;
+        double nx = wc[0] + Math.cos(ang) * sliceRx * margin;
+        double nz = wc[2] + Math.sin(ang) * sliceRz * margin;
         return new double[]{ nx, py, nz };
     }
 
@@ -112,6 +115,7 @@ public class Ellipsoid extends SceneObject {
             }
         }
 
+        double[] wc = worldCenter();               // world center for normal orientation
         for (int i = 0; i < latLines; i++) {
             for (int j = 0; j < lonLines; j++) {
                 int j2 = (j + 1) % lonLines;
@@ -119,7 +123,7 @@ public class Ellipsoid extends SceneObject {
                     grid[i][j], grid[i][j2],
                     grid[i + 1][j2], grid[i + 1][j]
                 };
-                out.add(ctx.bakeFace(color, quad, x, y, z));
+                out.add(ctx.bakeFace(color, quad, wc[0], wc[1], wc[2]));
             }
         }
     }
