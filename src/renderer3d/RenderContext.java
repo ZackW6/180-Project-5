@@ -122,6 +122,12 @@ public class RenderContext {
     public double getLightY() { return lightY; }
     public double getLightZ() { return lightZ; }
 
+    /** Set the default single-light falloff range (bumps the bake if active). */
+    public void setDefaultLightRange(double range) {
+        this.lightRange = range;
+        if (useDefaultLight) lightVersion++;
+    }
+
     public void setAmbient(double a) { this.ambient = a; }
     public double getAmbient() { return ambient; }
 

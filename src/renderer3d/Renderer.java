@@ -16,7 +16,7 @@ public class Renderer {
     private final JFrame frame;
     private final RenderPanel panel;
     private final Player player;
-    private final List<SceneObject> objects;
+    private final World world;
     private final RenderContext ctx;
     // Reused accumulator for the single global depth-sorted pass.
     private final List<RenderContext.Poly> allPolys = new ArrayList<>();
@@ -31,14 +31,15 @@ public class Renderer {
     private Cursor lockedCursor;   // fully transparent cursor used while locked
     private Cursor normalCursor = Cursor.getPredefinedCursor(Cursor.DEFAULT_CURSOR);
 
-    public Renderer(Player player, List<SceneObject> objects) {
+    public Renderer(Player player, World world) {
         this.player = player;
-        this.objects = objects;
+        this.world = world;
         this.ctx = new RenderContext(player, WIDTH, HEIGHT, FOV);
 
-        // Register EVERY light in the scene (including those nested inside
-        // composite Groups) as a colored point light driving the baked shading.
-        registerLights();
+        // Lighting is owned by the world (a static scene has fixed lamps; the maze
+        // streams warm lamps in and out and only re-bakes when that set changes).
+        world.update(player.getX(), player.getZ());
+        world.syncLights(ctx);
 
         frame = new JFrame("3D Renderer");
         frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
@@ -118,28 +119,16 @@ public class Renderer {
             if (dt > 0.1) dt = 0.1;     // clamp huge pauses (tab switched, GC)
             player.update(dt);
             checkCollisions();
+            // Stream maze chunks in/out around the player AFTER movement so the
+            // window is centered on where the player ended up this frame, then let
+            // the world update lighting (a cheap no-op unless the light set changed).
+            world.update(player.getX(), player.getZ());
+            world.syncLights(ctx);
             panel.repaint();
         });
         timer.start();
 
         panel.requestFocusInWindow();
-    }
-
-    /**
-     * Recursively collect every LightSource (including those nested inside
-     * Groups) and register it with the render context. If the scene has no
-     * lights, the single default overhead light remains in effect.
-     */
-    private void registerLights() {
-        List<LightSource> found = new ArrayList<>();
-        for (SceneObject obj : objects) obj.collectLights(found);
-        if (found.isEmpty()) return;      // keep the default light
-        ctx.clearLights();
-        for (LightSource l : found) {
-            double[] wp = l.getWorldPosition();
-            ctx.addLight(wp[0], wp[1], wp[2],
-                    l.getRange(), l.getIntensity(), l.getColor());
-        }
     }
 
     /** Hide the cursor, snap it to the panel center, and start capturing deltas. */
@@ -164,14 +153,13 @@ public class Renderer {
     }
 
     /**
-     * Resolve collisions between the player's body and the scene. The Player is
-     * a {@link Character}, so it owns a human-sized ellipsoid collider and does
-     * the inflated multi-sample ejection itself (each shape only knows how to
-     * eject a single point). This keeps the head/eyes a realistic distance clear
-     * of walls instead of phasing through them.
+     * Resolve collisions between the player's body and the streamed maze walls.
+     * The Player is a {@link Character}, so it owns a human-sized ellipsoid
+     * collider and does the inflated multi-sample ejection itself (each shape
+     * only knows how to eject a single point). Only loaded chunks are tested.
      */
     private void checkCollisions() {
-        player.resolveCollisions(objects);
+        player.resolveCollisions(world.getColliders());
     }
 
     /** Draw the world coordinate axes at the origin. */
@@ -191,7 +179,7 @@ public class Renderer {
 
     private void drawHUD(Graphics2D g2) {
         g2.setColor(new Color(0, 0, 0, 170));
-        g2.fillRect(8, 8, 340, 130);
+        g2.fillRect(8, 8, 360, 130);
         g2.setColor(Color.WHITE);
         g2.setFont(new Font("Monospaced", Font.PLAIN, 13));
         int ty = 28;
@@ -199,15 +187,9 @@ public class Renderer {
                 player.getX(), player.getY(), player.getZ()), 16, ty); ty += 18;
         g2.drawString(String.format("Yaw: %.2f  Pitch: %.2f",
                 player.getYaw(), player.getPitch()), 16, ty); ty += 18;
-        g2.drawString(String.format("Objects in scene: %d", objects.size()), 16, ty); ty += 18;
-
-        for (SceneObject obj : objects) {
-            double dist = obj.distanceTo(player.getX(), player.getY(), player.getZ());
-            if (dist < 15) {
-                g2.drawString(String.format("  %s d=%.1f", obj.toString(), dist), 16, ty);
-                ty += 16;
-                if (ty > 130) break;
-            }
+        // World owns its own status line(s) (seed/chunks/feature, or object counts).
+        for (String line : world.describe().split("\n")) {
+            g2.drawString(line, 16, ty); ty += 18;
         }
 
         g2.setColor(new Color(180, 180, 180));
@@ -231,16 +213,15 @@ public class Renderer {
             // exact occlusion (fixes the overlap artifacts), and this blit also
             // paints the background, so it runs before any line/HUD overlays.
             allPolys.clear();
-            for (SceneObject obj : objects) {
+            for (SceneObject obj : world.getRenderObjects()) {
                 allPolys.addAll(obj.getPolys(ctx));
             }
             ctx.drawPolygons(g2, allPolys);
 
             // Overlays drawn on top of the resolved image. render() is a no-op
-            // for solid shapes but lets Groups recursively draw nested LightSource
-            // markers.
+            // for solid shapes but lets Groups recursively draw custom markers.
             drawAxes(g2);
-            for (SceneObject obj : objects) {
+            for (SceneObject obj : world.getRenderObjects()) {
                 obj.render(g2, ctx);
             }
 
