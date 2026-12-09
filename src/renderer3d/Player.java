@@ -39,6 +39,9 @@ public class Player extends Character {
         pitch = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, pitch));
     }
 
+    /** Reset the view orientation to look straight ahead (used when a new level loads). */
+    public void resetLook() { this.yaw = 0; this.pitch = 0; }
+
     /**
      * Update position based on key input. Movement is on the XZ plane and is
      * scaled by {@code dt} (seconds since the last update) so the player moves

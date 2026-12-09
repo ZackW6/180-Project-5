@@ -39,7 +39,9 @@ public class TestWorld {
                 ? Long.parseLong(args[0])
                 : new Random().nextLong();
 
-        GameWorld world = new GameWorld(seed);
+        // Level 1 is the overgrown town; it carries a chance of an exit portal that
+        // the Renderer follows up into Level 2 (service tunnels). See Level.neighborhood().
+        GameWorld world = new GameWorld(seed, Level.neighborhood());
 
         // Spawn on a guaranteed-open cell near the origin.
         double[] spawn = world.getGenerator().findSpawn();

@@ -1,44 +1,98 @@
 package renderer3d;
 
-import java.awt.Color;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 
 /**
  * Streaming, infinite, procedurally generated maze world (the actual game world).
  *
- * It owns a {@link WorldGenerator} and keeps only the chunks within
- * {@link #STREAM_RADIUS_CHUNKS} of the player materialized as {@link Group}s. As
- * the player walks, new chunks are generated (from the seed, so they match exactly
- * what the same seed produces anywhere) and far chunks are discarded, bounding
- * memory to a fixed window around the player.
+ * <p>GameWorld no longer knows the list of environment types. It owns a {@link Level}
+ * recipe and a {@link WorldGenerator} built from it, and a {@link Decorator} that
+ * furnishes each biome. Which chunks light up, what color the walls/floor are, how
+ * dense the lamps are, and whether the level even has an exit are all read from the
+ * {@code Level}. Swapping to a new themed level (e.g. service tunnels) is done by
+ * handing GameWorld a different {@link Level} — see {@link TestWorld}.
+ *
+ * It keeps only the chunks within {@link #STREAM_RADIUS_CHUNKS} of the player
+ * materialized as {@link Group}s. As the player walks, new chunks are generated
+ * (deterministically from the seed) and far chunks are discarded, bounding memory to
+ * a fixed window.
  *
  * Every chunk group carries its own subdivided floor {@link Plane} tile so that the
- * streaming lamps pool light on the ground around them (a single giant floor face
- * would only ever be lit from one centroid and stay flat/dark far from origin). The
- * ceiling stays one large static box because it is above the lamps and reads fine
- * dark. Chunk groups are static once built, so they bake their shaded faces a single
- * time and then only get projected per frame; a face only re-bakes when the set of
- * nearby lamps changes (see {@link #syncLights}).
+ * streaming lamps pool light on the ground around them. Chunk groups are static once
+ * built, so they bake their shaded faces a single time and only re-bake when the set
+ * of nearby lamps/exit-lights changes (see {@link #syncLights}).
+ *
+ * <p>If the level {@link Level#hasNextLevel() has an exit}, a fraction of chunks
+ * also carry a glowing exit portal; when the player walks into one,
+ * {@link #isExitReached()} flips and the {@link Renderer} advances the level.
  */
 public class GameWorld implements World {
     /** Chunk radius kept loaded around the player (Chebyshev distance). */
-    private static final int STREAM_RADIUS_CHUNKS = 2;
+    private static final int STREAM_RADIUS_CHUNKS = 4;
+    /** How close (world units) the player must get to an exit to trigger it. */
+    private static final double EXIT_TRIGGER_R = 1.7;
 
     private final WorldGenerator gen;
+    private final Decorator decor;
+    private final Level level;
     private final long seed;
 
-    // Static overhead surface (huge, so it reads as infinite). The floor is
-    // streamed per-chunk instead, so it can be lit locally.
+    // Overhead surface. It is RE-CENTERED on the player every frame (see
+    // update()) so the world always reads as infinite; a static ceiling that
+    // only covers a fixed radius around the origin visibly ends after a few
+    // hundred units and broke the illusion (especially in dark tunnels). The
+    // floor is streamed per-chunk instead, so it can be lit locally.
     private final Box ceiling;
+
+    // Ground filler that follows the player, exactly like the ceiling. The
+    // streamed per-chunk floor tiles sit ABOVE it (y=0.0 vs y=-0.05) and are
+    // what actually receive lamp light; this plane only exists so that, past
+    // the edge of the loaded window, you still see floor instead of the void —
+    // the real fix for "finding the edge of the level" down a long tunnel.
+    private final Plane ground;
+
+    // Animated water drops leaking from tunnel/sewer pipes. Each drop is a
+    // top-level Box (NOT a child of its chunk Group) so moving it each frame
+    // dirties only its own tiny bake, never the whole chunk's. The color is
+    // deliberately near-white-cyan so the bead still reads clearly against the
+    // dim (ambient ~0.50) cold tunnels of the lower levels — a pale blue got
+    // washed out there and looked like "the water never drips."
+    private static final int DRIP_COLOR = new java.awt.Color(205, 240, 255).getRGB();
+    private static final double DRIP_SPEED = 3.2;   // fall speed (units/sec)
+    private static final double DRIP_PAUSE = 0.5;   // seconds between drops
+
+    // Color of the rare very-bright small-room light (warm white).
+    private static final int BRIGHT_COLOR = new java.awt.Color(255, 250, 235).getRGB();
+    private final Map<Long, List<Drop>> drops = new HashMap<>();
+
+    // Animated campfires / burning debris (level 3 crypt). Each fire is a small
+    // cluster of top-level rectangular-prism {@link Box} flame TONGUES (a hot
+    // central column ringed by cooler side licks), NOT children of the chunk
+    // Group, so flickering only re-bakes those few tiny prisms. Box half-extents
+    // are fixed at construction, so each tongue's guttering comes from its own
+    // COLOR lerp (cool red -> orange -> near-white) plus a vertical bob and a
+    // slight lean; every tongue runs on a DETUNED phase so they flicker
+    // independently rather than pulsing in lockstep. The fire's warm scene LIGHT,
+    // by contrast, is a STATIC streamed light (see syncLights) so the whole maze
+    // is not re-baked each frame — the walls stay lit but don't dance. That is
+    // the deliberate performance trade-off behind making the flames feel alive.
+    private static final int FLAME_LO   = new java.awt.Color(120, 28, 6).getRGB();   // cool red base
+    private static final int FLAME_MID  = new java.awt.Color(232, 112, 24).getRGB(); // orange
+    private static final int FLAME_HI   = new java.awt.Color(255, 236, 150).getRGB();// hot near-white
+    private static final int FIRE_LIGHT = new java.awt.Color(255, 150, 70).getRGB();
+    private final Map<Long, List<Fire>> fires = new HashMap<>();
 
     // Loaded chunks: key = packed (ccx,ccz), value = that chunk's Group.
     private final Map<Long, Group> loaded = new HashMap<>();
-    // Per-loaded-chunk lamp anchors (world x,z) for the active light set.
+    // Per-loaded-chunk streaming lamp anchors (world x,z).
     private final Map<Long, double[]> lamps = new HashMap<>();
+    // Per-loaded-chunk exit-portal anchors (world x,z), when the level has exits.
+    private final Map<Long, double[]> exits = new HashMap<>();
+    // Per-loaded-chunk "bright small room" anchors (world x,z) — rare strong lights.
+    private final Map<Long, double[]> brights = new HashMap<>();
 
     // Reused lists handed to the renderer each frame (avoid per-frame alloc).
     private final List<SceneObject> renderList = new ArrayList<>();
@@ -46,31 +100,38 @@ public class GameWorld implements World {
 
     // Lighting sync state.
     private boolean lightsDirty = true;   // force a first sync
-    private int litChunkCount = -1;       // cheap change detector
-    private long litChunkXor = 0;         // order-independent set signature
+    private int litCount = -1;            // cheap change detector (lamps + exits)
+    private long litXor = 0;              // order-independent set signature
 
-    // Shared palette.
-    private static final int LAMP_RGB = new Color(255, 214, 150).getRGB();
-    private static final int ASPHALT  = new Color(46, 46, 52).getRGB();
-    private static final int ROADLINE = new Color(206, 186, 92).getRGB();
-    private static final int WALK     = new Color(152, 152, 158).getRGB();
-    private static final int HEDGE    = new Color(52, 54, 62).getRGB();
-    private static final int TRUNK    = new Color(92, 64, 44).getRGB();
-    private static final int WATER    = new Color(50, 96, 150).getRGB();
+    private int lastPcx, lastPcz;         // for HUD "here" biome
+    private boolean exitReached = false;  // latches once the player hits an exit
 
-    private int lastPcx, lastPcz;         // for HUD "here" feature
+    // Streaming resilience. A chunk that throws while building is skipped (an
+    // empty floor is placed in its stead) instead of aborting the whole update
+    // pass. Before this guard, a single exception propagated out of update() and
+    // froze tick() + repaint() — the reported "frozen drips" + "box of no
+    // generation" that still let the player move (movement runs first). These
+    // counters are surfaced on the HUD so a real generation bug becomes visible.
+    private int failedChunks = 0;
+    private String lastBuildError = null;
 
-    public GameWorld(long seed) {
+    public GameWorld(long seed, Level level) {
         this.seed = seed;
-        this.gen = new WorldGenerator(seed);
+        this.level = level;
+        this.gen = new WorldGenerator(seed, level);
+        this.decor = new Decorator(gen, level);
 
         double half = 600.0;                      // covers ~all realistic play
         double wallH = WorldGenerator.WALL_H;
         // Ceiling: bottom surface at y = wallH. Never hit (player Y is locked low).
-        ceiling = new Box(0, wallH + 0.5, 0, half, 0.5, half, gen.ceilingColorRGB());
+        ceiling = new Box(0, wallH + 0.5, 0, half, 0.5, half, level.ceilingColor());
+        // Ground filler (single big quad, cheap): just past the lit window's edge.
+        ground = new Plane(0, -0.05, 0, 900.0, 900.0, 1,
+                new java.awt.Color(level.floorColor()).darker().darker().getRGB());
     }
 
     public long getSeed() { return seed; }
+    public Level getLevel() { return level; }
 
     /** Access the underlying generator (e.g. to find a spawn point). */
     public WorldGenerator getGenerator() { return gen; }
@@ -79,7 +140,7 @@ public class GameWorld implements World {
      * Called every frame with the player's world position. Loads any chunks now
      * within the streaming radius and unloads any that have drifted outside it
      * (with a one-chunk hysteresis margin so standing near a boundary does not
-     * thrash load/unload).
+     * thrash load/unload). Also checks whether the player walked into an exit.
      */
     @Override
     public void update(double px, double pz) {
@@ -87,14 +148,18 @@ public class GameWorld implements World {
         int pcz = Math.floorDiv((int) Math.floor(pz / WorldGenerator.CELL), WorldGenerator.CHUNK);
         lastPcx = pcx; lastPcz = pcz;
 
+        // Keep the ceiling AND the ground filler centered on the player so the
+        // world never runs out in any direction (the reported "edge" was the
+        // lit floor tiles ending while the ceiling already followed).
+        ceiling.setPosition(px, WorldGenerator.WALL_H + 0.5, pz);
+        ground.setPosition(px, -0.05, pz);
+
         // Load the window around the player.
         for (int dz = -STREAM_RADIUS_CHUNKS; dz <= STREAM_RADIUS_CHUNKS; dz++) {
             for (int dx = -STREAM_RADIUS_CHUNKS; dx <= STREAM_RADIUS_CHUNKS; dx++) {
                 long key = pack(pcx + dx, pcz + dz);
                 if (!loaded.containsKey(key)) {
-                    double[] anchor = gen.lampAnchorFor(pcx + dx, pcz + dz);
-                    if (anchor != null) lamps.put(key, anchor);   // before buildChunk reads it
-                    loaded.put(key, buildChunk(pcx + dx, pcz + dz));
+                    loadChunk(pcx + dx, pcz + dz, key);
                     lightsDirty = true;                 // set changed
                 }
             }
@@ -116,9 +181,24 @@ public class GameWorld implements World {
             for (int i = 0; i < toRemove.size(); i++) {
                 long k = toRemove.get(i);
                 loaded.remove(k);
+                drops.remove(k);
+                if (fires.remove(k) != null) lightsDirty = true;
                 if (lamps.remove(k) != null) lightsDirty = true;
+                if (exits.remove(k) != null) lightsDirty = true;
+                if (brights.remove(k) != null) lightsDirty = true;
                 int cx = (int) (k >> 32), cz = (int) k;
                 gen.forgetChunk(cx, cz);
+            }
+        }
+
+        // Exit proximity trigger: if the player is near any loaded portal, latch.
+        if (!exitReached && !exits.isEmpty()) {
+            for (double[] e : exits.values()) {
+                double dx = px - e[0], dz = pz - e[1];
+                if (dx * dx + dz * dz <= EXIT_TRIGGER_R * EXIT_TRIGGER_R) {
+                    exitReached = true;
+                    break;
+                }
             }
         }
     }
@@ -128,63 +208,208 @@ public class GameWorld implements World {
     public List<SceneObject> getRenderObjects() {
         renderList.clear();
         renderList.add(ceiling);
+        renderList.add(ground);           // filler under the streamed floor tiles
         for (Group g : loaded.values()) renderList.add(g);
+        for (List<Drop> ds : drops.values())
+            for (Drop d : ds) renderList.add(d.box);
+        for (List<Fire> fs : fires.values())
+            for (Fire f : fs)
+                for (Fire.Tongue tn : f.flames) renderList.add(tn.box);
         return renderList;
     }
+
+    /** Advance every animated water drop this frame. */
+    @Override
+    public void tick(double dt) {
+        if (drops.isEmpty() && fires.isEmpty()) return;
+        fireTime += dt;
+        for (List<Drop> ds : drops.values())
+            for (Drop d : ds) d.advance(dt);
+        for (List<Fire> fs : fires.values())
+            for (Fire f : fs) f.advance(fireTime);
+    }
+    private double fireTime = 0.0;   // shared clock so different fires flicker together
 
     /**
      * Objects the player can collide with: the loaded chunk groups (walls + solid
      * props). The ceiling never blocks horizontal movement and each chunk's floor
-     * tile is a collision-free {@link Plane}, so neither is queried here.
+     * tile is a collision-free {@link Plane}, so neither is queried here. The exit
+     * portal is intentionally not a collider (walking INTO it triggers the level
+     * change via the proximity check in {@link #update}).
      */
     @Override
     public List<SceneObject> getColliders() {
         colliderList.clear();
         for (Group g : loaded.values()) colliderList.add(g);
+        // Animated drops are deliberately NOT colliders (they are tiny and moving).
         return colliderList;
     }
 
     /**
-     * Reflect the currently-streamed lamps into the render context's light set,
-     * but only rebuild when the set of nearby lit chunks actually changed. That
-     * keeps baked faces valid for long stretches (walking inside one lit area)
-     * and only forces a one-time re-bake when crossing into/out of lamp coverage.
+     * Reflect the currently-streamed lamps and exit portals into the render
+     * context's light set, but only rebuild when the set actually changed. That
+     * keeps baked faces valid for long stretches and only forces a one-time
+     * re-bake when crossing into/out of coverage.
      */
     @Override
     public void syncLights(RenderContext ctx) {
-        int count = lamps.size();
+        int count = lamps.size() + exits.size() + brights.size();
+        for (List<Fire> fs : fires.values()) count += fs.size();
         long xor = 0;
-        for (double[] a : lamps.values()) {
-            xor ^= (long) (a[0] * 131.0) * 1_000_003L + (long) (a[1] * 131.0);
-        }
-        if (!lightsDirty && count == litChunkCount && xor == litChunkXor) return;
+        for (double[] a : lamps.values()) xor ^= sig(a);
+        for (double[] a : exits.values()) xor ^= sig(a) ^ 0x9E37L;
+        for (double[] a : brights.values()) xor ^= sig(a) ^ 0x5B03L;
+        for (List<Fire> fs : fires.values()) for (Fire f : fs) xor ^= sig(new double[]{f.x, f.z}) ^ 0xF137L;
+        if (!lightsDirty && count == litCount && xor == litXor) return;
 
-        litChunkCount = count;
-        litChunkXor = xor;
+        litCount = count;
+        litXor = xor;
         lightsDirty = false;
 
         ctx.clearLights();                 // back to a known base (default overhead)
-        ctx.setAmbient(0.60);              // keep un-lit corridors readable
-        double lampY = WorldGenerator.WALL_H - 0.6;
+        ctx.setAmbient(level.ambient());
+        double lampY = level.lampHeight();
         for (double[] a : lamps.values()) {
-            ctx.addLight(a[0], lampY, a[1], 15.0, 1.2, LAMP_RGB);
+            ctx.addLight(a[0], lampY, a[1], level.lampRange(), level.lampIntensity(), level.lampColor());
+        }
+        // Each exit portal casts its own bright, colored light so it reads as a beacon.
+        double exitY = 1.4;
+        for (double[] e : exits.values()) {
+            ctx.addLight(e[0], exitY, e[1], 14.0, 1.8, level.exitColor());
+        }
+        // The rare "bright room": a strong, tight white light that floods a nook.
+        double brightY = 1.9;
+        for (double[] b : brights.values()) {
+            ctx.addLight(b[0], brightY, b[1], 9.5, 2.6, BRIGHT_COLOR);
+        }
+        // Each fire is a STATIC warm light (constant intensity): its flicker lives in
+        // the flame geometry (see Fire.advance), not here, precisely so animating the
+        // fire does NOT force the entire streamed maze to re-bake every frame.
+        for (List<Fire> fs : fires.values()) {
+            for (Fire f : fs) {
+                ctx.addLight(f.x, 0.7 * f.scale, f.z, 11.0 * f.scale, 1.5, FIRE_LIGHT);
+            }
         }
     }
 
     @Override
+    public String levelName() { return level.name(); }
+
+    @Override
+    public boolean isExitReached() { return exitReached; }
+
+    @Override
     public String describe() {
-        int f = gen.featureAt(lastPcx, lastPcz);
-        return String.format("GameWorld  seed=%d  chunks=%d  lamps=%d  here=%s",
-                seed, loaded.size(), lamps.size(), WorldGenerator.featureName(f));
+        Biome b = gen.biomeAt(lastPcx, lastPcz);
+        String extra = level.hasNextLevel() ? "" : "  (final level)";
+        String line = String.format("%s%nChunks=%d lamps=%d exits=%d here=%s%s",
+                level.name(), loaded.size(), lamps.size(), exits.size(), b.label(), extra);
+        if (failedChunks > 0) {
+            // Make a generation fault visible on the HUD instead of silently freezing.
+            line += String.format("%n[!] %d chunk(s) failed to build: %s",
+                    failedChunks, lastBuildError);
+        }
+        return line;
     }
 
-    // --- Chunk construction ------------------------------------------------
+    /**
+     * Stream in one chunk. Every generator/anchor call that could conceivably throw
+     * runs inside the try, and on failure we still place a bare floor tile for the
+     * chunk so the player never falls into an un-rendered "hole" of no generation.
+     * This is the resilience that keeps the frame loop (tick + repaint) alive even
+     * if one chunk is bad — the previously-reported freeze symptom.
+     */
+    private void loadChunk(int ccx, int ccz, long key) {
+        try {
+            double[] anchor = gen.lampAnchorFor(ccx, ccz);
+            if (anchor != null) lamps.put(key, anchor);   // before buildChunk reads it
+            double[] ex = gen.exitAnchorFor(ccx, ccz);
+            if (ex != null) exits.put(key, ex);
+            double[] br = gen.brightAnchorsFor(ccx, ccz);
+            if (br != null) brights.put(key, br);
+            double[] dr = gen.dripAnchorsFor(ccx, ccz);
+            if (dr.length > 0) {
+                List<Drop> list = new ArrayList<>();
+                for (int i = 0; i + 3 < dr.length; i += 4)
+                    list.add(new Drop(dr[i], dr[i + 1], dr[i + 2], dr[i + 3]));
+                drops.put(key, list);
+            }
+            // Animated burning-debris fires: the static logs are built by the
+            // decorator (during buildChunk below); here we own the flickering flame
+            // as top-level shapes + a fixed warm light anchor.
+            double[] fr = gen.fireAnchorsFor(ccx, ccz);
+            if (fr.length > 0) {
+                List<Fire> list = new ArrayList<>();
+                for (int i = 0; i + 3 < fr.length; i += 4)
+                    list.add(new Fire(fr[i], fr[i + 1], fr[i + 2], fr[i + 3]));
+                fires.put(key, list);
+                lightsDirty = true;                 // fires add scene lights
+            }
+            loaded.put(key, buildChunk(ccx, ccz));
+        } catch (RuntimeException err) {
+            failedChunks++;
+            lastBuildError = "chunk " + ccx + "," + ccz + ": "
+                    + err.getClass().getSimpleName() + " " + err.getMessage();
+            System.err.println("GameWorld: skipping bad " + lastBuildError);
+            err.printStackTrace();
+            // Drop any partial state for this key, then place a bare walkable floor
+            // so the player can cross the gap instead of getting stuck in the void.
+            drops.remove(key);
+            fires.remove(key);
+            lamps.remove(key);
+            exits.remove(key);
+            brights.remove(key);
+            loaded.put(key, bareFloor(ccx, ccz));
+        }
+    }
+
+    /** A minimal lit floor tile with no walls/props, used to bridge a failed chunk. */
+    private Group bareFloor(int ccx, int ccz) {
+        double span = WorldGenerator.CHUNK * WorldGenerator.CELL;
+        Group g = new Group(ccx * span, 0, ccz * span);
+        g.add(new Plane(span / 2.0, 0.0, span / 2.0, span, span,
+                1, level.floorColor()));
+        return g;
+    }
 
     /**
-     * Build one chunk as a Group: its lit floor tile, its wall columns, then
-     * feature props. The Group sits at the chunk's world origin and children are in
-     * local space, so the whole chunk is one SceneObject that forwards collision
-     * and baked faces to children automatically.
+     * Anti-void safety net. If the player somehow ends up outside the loaded chunk
+     * window (e.g. standing where a chunk failed to build), gently pull them back to
+     * the nearest loaded chunk center so they cannot wander into an empty region.
+     * Returns the (possibly adjusted) {x, z}.
+     */
+    public double[] clampToLoaded(double px, double pz) {
+        if (loaded.isEmpty()) return new double[]{px, pz};
+        int span = WorldGenerator.CHUNK;
+        int pcx = Math.floorDiv((int) Math.floor(px / WorldGenerator.CELL), span);
+        int pcz = Math.floorDiv((int) Math.floor(pz / WorldGenerator.CELL), span);
+        if (loaded.containsKey(pack(pcx, pcz))) return new double[]{px, pz};
+        // Nearest loaded chunk center within the streaming radius.
+        double bestD2 = Double.MAX_VALUE;
+        double bx = px, bz = pz;
+        for (Long k : loaded.keySet()) {
+            long kk = k;
+            int cx = (int) (kk >> 32);
+            int cz = (int) kk;
+            double ccxWorld = (cx + 0.5) * span * WorldGenerator.CELL;
+            double cczWorld = (cz + 0.5) * span * WorldGenerator.CELL;
+            double dx = ccxWorld - px, dz = cczWorld - pz;
+            double d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) { bestD2 = d2; bx = ccxWorld; bz = cczWorld; }
+        }
+        return new double[]{bx, bz};
+    }
+
+    /** Number of chunks that failed to build this session (HUD diagnostic). */
+    public int getFailedChunks() { return failedChunks; }
+
+    /** --- Chunk construction ------------------------------------------------ */
+
+    /**
+     * Build one chunk as a Group: its lit floor tile, its wall columns, the biome's
+     * props (via the decorator), the glowing lamp post, and the exit portal if this
+     * chunk carries one. The Group sits at the chunk's world origin and children are
+     * in local space, so the whole chunk is one SceneObject.
      */
     private Group buildChunk(int ccx, int ccz) {
         double c = WorldGenerator.CELL;
@@ -194,7 +419,7 @@ public class GameWorld implements World {
 
         // Lit floor tile: one flat cell per maze cell so nearby lamps pool light.
         g.add(new Plane(span / 2.0, 0.0, span / 2.0, span, span,
-                WorldGenerator.CHUNK, gen.floorColorRGB()));
+                WorldGenerator.CHUNK, level.floorColor()));
 
         for (int lz = 0; lz < WorldGenerator.CHUNK; lz++) {
             for (int lx = 0; lx < WorldGenerator.CHUNK; lx++) {
@@ -207,247 +432,204 @@ public class GameWorld implements World {
             }
         }
 
-        // Feature-specific props, added in local chunk space.
-        addProps(g, ccx, ccz, c, wallH);
+        // Biome-specific props (houses, trees, pipes, ...), deterministic per chunk.
+        decor.decorate(g, ccx, ccz);
+
+        // Streaming lamp post, if this chunk carries one.
+        double[] anchor = lamps.get(pack(ccx, ccz));
+        if (anchor != null) {
+            addLampPost(g, anchor[0] - g.getX(), anchor[1] - g.getZ(), wallH);
+        }
+
+        // Level-exit portal, if this chunk carries one.
+        double[] ex = exits.get(pack(ccx, ccz));
+        if (ex != null) {
+            addExitBeacon(g, ex[0] - g.getX(), ex[1] - g.getZ(), wallH);
+        }
         return g;
     }
 
-    /**
-     * Drop in readable props so features are distinct and discoverable, plus the
-     * glowing lamp post wherever the chunk carries a streaming light.
-     */
-    private void addProps(Group g, int ccx, int ccz, double c, double wallH) {
-        int feature = gen.featureAt(ccx, ccz);
-
-        if (feature == WorldGenerator.F_NEIGHBORHOOD) {
-            addNeighborhood(g, ccx, ccz, c);
-        } else if (feature == WorldGenerator.F_PARK) {
-            addPark(g, ccx, ccz, c);
-        } else if (feature == WorldGenerator.F_PLAZA || feature == WorldGenerator.F_PILLARS) {
-            addPlazaMarker(g, ccx, ccz, c, wallH);
-        }
-
-        // Lamp post wherever this chunk carries a streaming lamp.
-        double[] anchor = lamps.get(pack(ccx, ccz));
-        if (anchor != null) {
-            double lx = anchor[0] - g.getX();
-            double lz = anchor[1] - g.getZ();
-            addLampPost(g, lx, lz, c, wallH);
-        }
-    }
-
     /** A slim post with a small glowing head that matches the streaming lamp. */
-    private void addLampPost(Group g, double lx, double lz, double c, double wallH) {
-        g.add(new Box(lx, wallH * 0.35, lz, 0.06, wallH * 0.35, 0.06, HEDGE));
-        g.add(new Box(lx, wallH - 0.55, lz, 0.16, 0.10, 0.16, HEDGE));
-        g.add(new LightSource(lx, wallH - 0.75, lz, 0.14, LAMP_RGB)
+    private void addLampPost(Group g, double lx, double lz, double wallH) {
+        int color = level.lampColor();
+        g.add(new Box(lx, wallH * 0.35, lz, 0.06, wallH * 0.35, 0.06, new java.awt.Color(52, 54, 62).getRGB()));
+        g.add(new Box(lx, level.lampHeight(), lz, 0.16, 0.10, 0.16, new java.awt.Color(52, 54, 62).getRGB()));
+        // Marker only (range/intensity 0): the real light is the streamed one in syncLights.
+        g.add(new LightSource(lx, level.lampHeight() - 0.2, lz, 0.14, color)
                 .setRange(0).setIntensity(0));
     }
 
-    /** A low glowing fountain-ish block in the middle of plaza/pillar rooms. */
-    private void addPlazaMarker(Group g, int ccx, int ccz, double c, double wallH) {
-        int[][] cand = { {WorldGenerator.MID, WorldGenerator.MID} };
-        for (int[] cell : cand) {
-            if (solidAt(ccx, ccz, cell[0], cell[1])) continue;
-            double lx = (cell[0] + 0.5) * c, lz = (cell[1] + 0.5) * c;
-            int stone = new Color(120, 118, 110).getRGB();
-            g.add(new Box(lx, 0.22, lz, c * 0.5, 0.22, c * 0.5, stone));
-            g.add(new Box(lx, 0.5, lz, c * 0.28, 0.28, c * 0.28, WATER));
-            g.add(new LightSource(lx, 0.9, lz, 0.12, new Color(180, 220, 255).getRGB())
-                    .setRange(0).setIntensity(0));
-            return;
-        }
-    }
-
-    // --- Neighborhood: roads + sidewalks + houses + streetlamps ------------
-
     /**
-     * Lay an asphalt road along the two cleared street lines with dashed center
-     * lines, concrete sidewalks beside them, small houses in open blocks, and a
-     * pair of short streetlamps at the crossing. All in local chunk space.
+     * The glowing exit to the next level: a ring of base light plus a bright,
+     * gently tapered pillar and an open cube of light. It IS a light source (its
+     * real light is streamed in {@link #syncLights}); walking into it triggers the
+     * transition (see the proximity check in {@link #update}).
      */
-    private void addNeighborhood(Group g, int ccx, int ccz, double c) {
-        int[] st = gen.neighborhoodStreets(ccx, ccz);
-        int streetZ = st[0];   // horizontal street: constant local row z = streetZ
-        int streetX = st[1];   // vertical street: constant local col x = streetX
-
-        // Asphalt decals on each open street cell (thin, just above the floor).
-        for (int i = 1; i < WorldGenerator.CHUNK - 1; i++) {
-            if (!solidAt(ccx, ccz, i, streetZ)) roadDecal(g, i, streetZ, c, true);
-            if (!solidAt(ccx, ccz, streetX, i)) roadDecal(g, streetX, i, c, false);
-        }
-
-        // Dashed center line down the longer street.
-        int midX = WorldGenerator.MID, midZ = WorldGenerator.MID;
-        if (!solidAt(ccx, ccz, midX, streetZ)) {
-            for (int i = 1; i < WorldGenerator.CHUNK - 1; i += 2)
-                if (!solidAt(ccx, ccz, i, streetZ))
-                    dash(g, i, streetZ, c, true);
-        }
-        if (!solidAt(ccx, ccz, streetX, midZ)) {
-            for (int i = 1; i < WorldGenerator.CHUNK - 1; i += 2)
-                if (!solidAt(ccx, ccz, streetX, i))
-                    dash(g, streetX, i, c, false);
-        }
-
-        // Sidewalk slabs beside the horizontal street (cells one row off), and
-        // beside the vertical street (cells one column off) where they're open.
-        for (int i = 1; i < WorldGenerator.CHUNK - 1; i++) {
-            if (!solidAt(ccx, ccz, i, streetZ - 1)) walkDecal(g, i, streetZ - 1, c);
-            if (!solidAt(ccx, ccz, i, streetZ + 1)) walkDecal(g, i, streetZ + 1, c);
-        }
-
-        // Houses: fit up to three small houses into open 2x2 blocks near the streets.
-        int placed = 0;
-        int[][] spots = {
-            {streetX + 1, streetZ + 1}, {streetX - 1, streetZ - 1},
-            {streetX + 1, streetZ - 1}, {streetX - 1, streetZ + 1},
-            {2, 2}, {WorldGenerator.CHUNK - 3, 2}, {2, WorldGenerator.CHUNK - 3}
-        };
-        for (int[] sp : spots) {
-            if (placed >= 3) break;
-            if (sp[0] < 1 || sp[1] < 1 || sp[0] > WorldGenerator.CHUNK - 2 || sp[1] > WorldGenerator.CHUNK - 2)
-                continue;
-            // Need a 2x2 open footprint centered roughly on the spot.
-            int cx = sp[0], cz = sp[1];
-            if (solidAt(ccx, ccz, cx, cz) || solidAt(ccx, ccz, cx + 1, cz)
-                    || solidAt(ccx, ccz, cx, cz + 1) || solidAt(ccx, ccz, cx + 1, cz + 1))
-                continue;
-            double bx = (cx + 1.0) * c, bz = (cz + 1.0) * c;   // local center of 2x2
-            if (overlapsStreet(cx, cz, streetX, streetZ)) continue;
-            house(g, bx, bz, c);
-            placed++;
-        }
-
-        // Two streetlamps flanking the crossing (short, so they clear the ceiling).
-        if (!solidAt(ccx, ccz, streetX, streetZ)) {
-            double[] a1 = worldOpenNear(ccx, ccz, streetX - 1, streetZ, c);
-            double[] a2 = worldOpenNear(ccx, ccz, streetX, streetZ - 1, c);
-            if (a1 != null) addLampPost(g, a1[0] - g.getX(), a1[1] - g.getZ(), c, WorldGenerator.WALL_H);
-            if (a2 != null) addLampPost(g, a2[0] - g.getX(), a2[1] - g.getZ(), c, WorldGenerator.WALL_H);
-        }
-    }
-
-    /** True if a footprint at cell (cx,cz) would sit on a street line. */
-    private boolean overlapsStreet(int cx, int cz, int streetX, int streetZ) {
-        return cx == streetX || cz == streetZ || (cx + 1) == streetX || (cz + 1) == streetZ;
-    }
-
-    private void roadDecal(Group g, int lx, int lz, double c, boolean horiz) {
-        double x = (lx + 0.5) * c, z = (lz + 0.5) * c;
-        double w = horiz ? c : c * 0.66;
-        double d = horiz ? c * 0.66 : c;
-        g.add(new Plane(x, 0.02, z, w, d, 1, ASPHALT));
-    }
-
-    private void dash(Group g, int lx, int lz, double c, boolean horiz) {
-        double x = (lx + 0.5) * c, z = (lz + 0.5) * c;
-        if (horiz) g.add(new Plane(x, 0.03, z, c * 0.42, c * 0.10, 1, ROADLINE));
-        else       g.add(new Plane(x, 0.03, z, c * 0.10, c * 0.42, 1, ROADLINE));
-    }
-
-    private void walkDecal(Group g, int lx, int lz, double c) {
-        double x = (lx + 0.5) * c, z = (lz + 0.5) * c;
-        g.add(new Plane(x, 0.05, z, c * 0.9, c * 0.9, 1, WALK));
-    }
-
-    /** Compact house sized to fit beneath the low maze ceiling. */
-    private void house(Group g, double bx, double bz, double c) {
-        int wall = new Color(150, 112, 90).getRGB();
-        int roof = new Color(96, 58, 48).getRGB();
-        double hw = c * 0.82, hd = c * 0.82;   // half extents -> ~2 cells footprint
-        double wh = 1.55, rh = 0.95;           // wall + roof, top < 3.0 ceiling
-        g.add(new Box(bx, wh / 2.0, bz, hw, wh / 2.0, hd, wall));
-        g.add(new Pyramid(bx, wh + rh / 2.0, bz, Math.max(hw, hd) + 0.15, rh, roof));
-        // Door + a window on the +Z face for a lived-in look.
-        double front = bz + hd + 0.02;
-        g.add(new Box(bx, 0.55, front, 0.32, 0.55, 0.04, new Color(70, 46, 30).getRGB()));
-        g.add(new Box(bx - hw * 0.55, 1.0, front, 0.28, 0.28, 0.03,
-                new Color(150, 210, 240).getRGB()));
-    }
-
-    // --- Park: trees + pond + benches --------------------------------------
-
-    /**
-     * Scatter simple trees (trunk + canopy), a pond, and a bench across the open
-     * park interior. Everything stays below the ceiling and small trees double as
-     * gentle obstacles (their trunk box collides).
-     */
-    private void addPark(Group g, int ccx, int ccz, double c) {
-        Random rng = gen.chunkRandom(ccx, ccz);
-        int trees = 6 + rng.nextInt(6);
-        int planted = 0, tries = 0;
-        while (planted < trees && tries++ < 60) {
-            int lx = 1 + rng.nextInt(WorldGenerator.CHUNK - 2);
-            int lz = 1 + rng.nextInt(WorldGenerator.CHUNK - 2);
-            if (solidAt(ccx, ccz, lx, lz)) continue;
-            if (lx == WorldGenerator.MID || lz == WorldGenerator.MID) continue; // keep doors/cross clear
-            double x = (lx + 0.5) * c, z = (lz + 0.5) * c;
-            tree(g, x, z, rng);
-            planted++;
-        }
-
-        // Pond: a flat blue patch in a clear corner block, if open.
-        int px = 2, pz = 2;
-        if (!solidAt(ccx, ccz, px, pz) && !solidAt(ccx, ccz, px + 1, pz)
-                && !solidAt(ccx, ccz, px, pz + 1) && !solidAt(ccx, ccz, px + 1, pz + 1)) {
-            double x = (px + 1.0) * c, z = (pz + 1.0) * c;
-            g.add(new Plane(x, 0.02, z, c * 1.8, c * 1.4, 3, WATER));
-            // stone rim
-            int stone = new Color(120, 118, 110).getRGB();
-            g.add(new Box(x, 0.06, z - c * 0.75, c * 1.0, 0.06, 0.14, stone));
-            g.add(new Box(x, 0.06, z + c * 0.75, c * 1.0, 0.06, 0.14, stone));
-        }
-
-        // A couple of benches near the center cross (simple box assemblies).
-        int[] bx = { WorldGenerator.MID - 1, WorldGenerator.MID + 1 };
-        for (int k = 0; k < bx.length; k++) {
-            int lx = bx[k], lz = WorldGenerator.MID + (k == 0 ? -2 : 2);
-            if (solidAt(ccx, ccz, lx, lz)) continue;
-            bench(g, (lx + 0.5) * c, (lz + 0.5) * c, c);
-        }
-    }
-
-    /** A small stylized tree: brown trunk (collides) + green leafy canopy. */
-    private void tree(Group g, double x, double z, Random rng) {
-        double th = 0.7 + rng.nextDouble() * 0.4;        // trunk height
-        g.add(new Box(x, th / 2.0, z, 0.12, th / 2.0, 0.12, TRUNK));
-        double cr = 0.55 + rng.nextDouble() * 0.35;      // canopy radius
-        double cy = th + cr * 0.8;                       // canopy center
-        if (cy + cr > WorldGenerator.WALL_H) cy = WorldGenerator.WALL_H - cr; // clamp under ceiling
-        int leaf = new Color(50 + rng.nextInt(30), 110 + rng.nextInt(40),
-                55 + rng.nextInt(25)).getRGB();
-        g.add(new Sphere(x, cy, z, cr, leaf));
-    }
-
-    /** A simple park bench: seat + back + legs, low enough to walk near. */
-    private void bench(Group g, double x, double z, double c) {
-        int wood = new Color(120, 84, 52).getRGB();
-        g.add(new Box(x, 0.34, z, c * 0.45, 0.05, 0.28, wood));         // seat
-        g.add(new Box(x, 0.6, z - 0.24, c * 0.45, 0.22, 0.05, wood));   // back
-        g.add(new Box(x - c * 0.4, 0.17, z, 0.05, 0.17, 0.26, HEDGE));  // legs
-        g.add(new Box(x + c * 0.4, 0.17, z, 0.05, 0.17, 0.26, HEDGE));
+    private void addExitBeacon(Group g, double lx, double lz, double wallH) {
+        int col = level.exitColor();
+        java.awt.Color hc = new java.awt.Color(col);
+        // Glowing floor ring.
+        g.add(new Plane(lx, 0.06, lz, WorldGenerator.CELL * 1.5, WorldGenerator.CELL * 1.5, 3,
+                hc.darker().getRGB()));
+        // Four slim corner posts to frame it.
+        double off = WorldGenerator.CELL * 0.5;
+        int post = new java.awt.Color(50, 52, 58).getRGB();
+        g.add(new Box(lx - off, 1.0, lz - off, 0.12, 1.0, 0.12, post));
+        g.add(new Box(lx + off, 1.0, lz - off, 0.12, 1.0, 0.12, post));
+        g.add(new Box(lx - off, 1.0, lz + off, 0.12, 1.0, 0.12, post));
+        g.add(new Box(lx + off, 1.0, lz + off, 0.12, 1.0, 0.12, post));
+        // The luminous core: a stack of bright boxes rising to a marker light.
+        g.add(new Box(lx, 0.7, lz, 0.5, 0.7, 0.5, hc.darker().darker().getRGB()));
+        g.add(new Box(lx, 1.6, lz, 0.34, 0.4, 0.34, hc.getRGB()));
+        g.add(new LightSource(lx, 2.2, lz, 0.4, hc.brighter().brighter().getRGB())
+                .setRange(0).setIntensity(0));
     }
 
     // --- Small helpers -----------------------------------------------------
 
-    /** World-space center of an open cell at/after (from local lx,lz), or null if solid. */
-    private double[] worldOpenNear(int ccx, int ccz, int lx, int lz, double c) {
-        if (lx < 0 || lz < 0 || lx >= WorldGenerator.CHUNK || lz >= WorldGenerator.CHUNK)
-            return null;
-        if (solidAt(ccx, ccz, lx, lz)) return null;
-        int gx = ccx * WorldGenerator.CHUNK + lx;
-        int gz = ccz * WorldGenerator.CHUNK + lz;
-        return new double[]{ (gx + 0.5) * c, (gz + 0.5) * c };
-    }
-
-    private boolean solidAt(int ccx, int ccz, int lx, int lz) {
-        if (lx < 0 || lz < 0 || lx >= WorldGenerator.CHUNK || lz >= WorldGenerator.CHUNK)
-            return true;
-        return gen.isSolid(ccx * WorldGenerator.CHUNK + lx, ccz * WorldGenerator.CHUNK + lz);
+    private static long sig(double[] a) {
+        return (long) (a[0] * 131.0) * 1_000_003L + (long) (a[1] * 131.0);
     }
 
     private static long pack(int ccx, int ccz) {
         return ((long) ccx << 32) ^ (ccz & 0xFFFFFFFFL);
+    }
+
+    // --- Animated water drop ----------------------------------------------
+
+    /**
+     * One falling water drop under a leaking pipe. It free-falls from the pipe
+     * height to just above the floor, then pauses (a new drop "forms") before
+     * falling again. Owning the Box at the top level means only this tiny
+     * object's baked faces are rebuilt each frame, not the whole chunk's.
+     */
+    private static final class Drop {
+        final Box box;
+        final double x, z, topY;
+        double y;
+        double wait;
+        Drop(double x, double z, double topY, double phase) {
+            this.x = x; this.z = z; this.topY = topY;
+            // Desync drops so they don't all fall in lockstep.
+            this.y = topY - phase * (topY - 0.15);
+            // A small bright falling bead (the size the player prefers).
+            this.box = new Box(x, this.y, z, 0.05, 0.07, 0.05, DRIP_COLOR);
+        }
+        void advance(double dt) {
+            if (wait > 0.0) {           // a drop is forming back at the pipe
+                wait -= dt;
+                box.setPosition(x, topY, z);
+                return;
+            }
+            y -= DRIP_SPEED * dt;
+            if (y <= 0.15) {            // landed: restart the cycle
+                y = topY;
+                wait = DRIP_PAUSE;
+                box.setPosition(x, topY, z);
+            } else {
+                box.setPosition(x, y, z);
+            }
+        }
+    }
+
+    // --- Animated campfire / burning debris --------------------------------
+
+    /**
+     * One flickering fire built from a small cluster of rectangular-prism
+     * {@link Box} flame tongues (a hot central column surrounded by cooler side
+     * licks). All tongues are top-level shapes owned by GameWorld (NOT children
+     * of a chunk Group) so animating them re-bakes only those few tiny prisms.
+     * {@link Box} half-extents are fixed at construction, so each tongue's
+     * guttering is expressed through its own COLOR lerp plus a vertical bob and
+     * a slight lean; every tongue runs on a DETUNED phase so the flames flicker
+     * independently instead of pulsing in lockstep. The fire's warm scene light
+     * stays STATIC (added once in {@link #syncLights}) so the maze walls don't
+     * re-bake each frame.
+     */
+    private static final class Fire {
+        // One flame tongue: a rectangular prism plus the fixed geometry and the
+        // per-tongue detune factors/phase needed to animate it from the shared
+        // clock. Kept parallel to the flames[] array.
+        private static final class Tongue {
+            final Box box;
+            final double baseX, baseZ; // resting footprint center on the floor
+            final double baseY;        // resting vertical center of this prism
+            final double bobAmt;       // how far it rises as it brightens
+            final double lean;         // max tilt (radians) at full brightness
+            final double rate1, rate2; // two detuned flicker frequencies
+            final double phase;        // per-tongue phase offset (desync)
+            Tongue(Box box, double baseX, double baseZ, double baseY,
+                   double bobAmt, double lean, double rate1, double rate2,
+                   double phase) {
+                this.box = box; this.baseX = baseX; this.baseZ = baseZ;
+                this.baseY = baseY; this.bobAmt = bobAmt; this.lean = lean;
+                this.rate1 = rate1; this.rate2 = rate2; this.phase = phase;
+            }
+        }
+        final Tongue[] flames;
+        final double x, z, scale, phase;
+        Fire(double x, double z, double scale, double phase) {
+            this.x = x; this.z = z; this.scale = scale; this.phase = phase;
+            // A hot central column plus five shorter side licks arranged around
+            // it, so each fire reads as several independent flames. The center
+            // is taller and brighter (higher hue range), the sides cooler.
+            // Layout is in unscaled units, multiplied by scale at construction.
+            //      {dx,  dz,  hx,  hz,  top, lean, rate1, rate2}
+            final double[][] L = {
+                { 0.00,  0.00, 0.17, 0.17, 0.62, 0.14,  7.1, 11.3 }, // core
+                { 0.20,  0.05, 0.11, 0.11, 0.40, 0.34,  9.7,  5.3 },
+                {-0.18,  0.12, 0.10, 0.10, 0.36, 0.30,  8.3, 12.9 },
+                { 0.06, -0.20, 0.10, 0.10, 0.44, 0.32, 10.9,  6.7 },
+                {-0.08,-0.16, 0.09, 0.09, 0.32, 0.28,  6.1,  9.1 },
+                { 0.16,  0.18, 0.09, 0.09, 0.38, 0.30, 12.1,  7.7 },
+            };
+            int n = L.length;
+            this.flames = new Tongue[n];
+            for (int i = 0; i < n; i++) {
+                double dx = L[i][0] * scale, dz = L[i][1] * scale;
+                double hx = L[i][2] * scale, hz = L[i][3] * scale;
+                double top = L[i][4] * scale;
+                double hy = top * 0.5;               // prism spans ~0..top
+                double baseY = 0.06 * scale + hy;    // sit just above the logs
+                double lean = L[i][5];
+                double r1 = L[i][6], r2 = L[i][7];
+                double ph = phase * 6.2832 + i * 1.9; // desync each tongue
+                Box b = new Box(x + dx, baseY, z + dz, hx, hy, hz, FLAME_MID);
+                flames[i] = new Tongue(b, x + dx, z + dz, baseY,
+                        0.10 * scale, lean, r1, r2, ph);
+            }
+        }
+        void advance(double t) {
+            for (int i = 0; i < flames.length; i++) {
+                Tongue f = flames[i];
+                // Irregular flicker in [0,1] from two detuned sines, per tongue.
+                double s = 0.5 + 0.5 * Math.sin(t * f.rate1 + f.phase)
+                                * Math.sin(t * f.rate2 + f.phase * 0.5);
+                if (s < 0.0) s = 0.0; else if (s > 1.0) s = 1.0;
+                // Color: the taller the flame, the hotter it burns — center (top
+                // column) reaches the near-white hue, side licks stay orange/red.
+                double hot = (i == 0) ? 0.55 + 0.45 * s : 0.30 + 0.55 * s;
+                f.box.setColor(fireColor(hot));
+                // Bob up as it brightens and lean a little; the center stays
+                // upright, the side licks wobble outward.
+                f.box.setPosition(f.baseX, f.baseY + f.bobAmt * s, f.baseZ);
+                double tilt = f.lean * (s - 0.5);
+                f.box.setRotation(tilt, 0.0, tilt * 0.6);
+            }
+        }
+        // Map a normalized heat [0,1] through the three-stop ramp LO->MID->HI.
+        private static int fireColor(double heat) {
+            return (heat < 0.5)
+                ? lerpColor(FLAME_LO, FLAME_MID, heat * 2.0)
+                : lerpColor(FLAME_MID, FLAME_HI, (heat - 0.5) * 2.0);
+        }
+        private static int lerpColor(int a, int b, double t) {
+            int ar = (a >> 16) & 0xFF, ag = (a >> 8) & 0xFF, ab = a & 0xFF;
+            int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
+            int r = (int) (ar + (br - ar) * t);
+            int g = (int) (ag + (bg - ag) * t);
+            int bl = (int) (ab + (bb - ab) * t);
+            return (r << 16) | (g << 8) | bl;
+        }
     }
 }

@@ -20,6 +20,14 @@ public interface World {
     /** Advance per-frame state (e.g. stream chunks around the player). */
     void update(double px, double pz);
 
+    /**
+     * Advance any time-based animation (default: nothing). Worlds that have
+     * moving parts — like {@link GameWorld}'s dripping water — update their
+     * animated props here. Called by the {@link Renderer} once per frame with
+     * the frame's delta time, after {@link #update}.
+     */
+    default void tick(double dt) { }
+
     /** Every object to draw this frame (opaque geometry + light markers). */
     List<SceneObject> getRenderObjects();
 
@@ -35,4 +43,24 @@ public interface World {
 
     /** A short multi-line description shown in the HUD. */
     String describe();
+
+    /** Human-readable name of the level this world represents (shown in the HUD). */
+    default String levelName() { return "World"; }
+
+    /**
+     * True once the player has reached this world's exit (if it has one). The
+     * {@link Renderer} polls this each frame and, when it flips, swaps in the
+     * next level. Worlds without an exit always return false.
+     */
+    default boolean isExitReached() { return false; }
+
+    /**
+     * Anti-void safety net: if the player is outside the loaded region, return a
+     * corrected {x, z} to pull them back inside; otherwise return them unchanged.
+     * Streaming worlds (e.g. {@link GameWorld}) override this; static worlds keep
+     * the default no-op.
+     */
+    default double[] clampToLoaded(double px, double pz) {
+        return new double[]{px, pz};
+    }
 }
